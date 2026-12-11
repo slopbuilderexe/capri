@@ -573,6 +573,7 @@ struct Slots {
     /// Last frame in which `evict_lru_textures` found zero evictable textures,
     /// avoiding repeated `by_texture` scans within the same frame.
     evict_checked_frame: u32,
+    last_regulation: Option<u32>,
     /// Persistent-region slots observed changing without a descriptor method
     /// (genuine byte-copies): re-checked on every mid-frame regional sync so
     /// they never stay stale until the next frame's full scan.
@@ -1861,7 +1862,7 @@ fn unordered_view(host: &Host, texture: &HostTexture, desc: Option<&[u32; 10]>) 
 fn shader_entry(host: &Host, texture: Arc<HostTexture>, desc: Option<&[u32; 10]>, make_textures: bool) -> Resolved {
     texture.mark_shader_viewed();
     if make_textures {
-        texture.for_draw();
+        texture.prepare_for_sampling();
     }
     // A host-only texture not made yet has had nothing written to it: its
     // reads are zeros, a stand-in's (`textures::stand_in`), and it is not
@@ -2386,6 +2387,21 @@ impl Mirror {
         format!("{held}; entry {entry:x?}; record {record}")
     }
 
+    /// Inspect the bound depth input under the same lock as the retained view.
+    pub(super) fn remap_input(&self, index: u32, direct_resource: Option<u64>, target: &Arc<HostTexture>) -> Result<(), &'static str> {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Kept::Texture { texture, view, .. }) = slots.kept.get(&index) else {
+            return Err("depth remap input is unresolved");
+        };
+        super::standin::check_remap_input(
+            (view.width(), view.height()),
+            textures::is_stand_in(view),
+            Arc::ptr_eq(texture, target),
+            direct_resource.unwrap_or_else(|| self.read(index)[1]),
+            view.gpuResourceID().to_raw(),
+        )
+    }
+
     pub(crate) fn texture_at(&self, index: u32) -> Option<Texture> {
         if index >= self.count {
             return None;
@@ -2486,6 +2502,9 @@ impl Mirror {
         const UNSEEN_FRAMES: u32 = 150;
         /// Promotions a frame, in bytes (their uploads are this frame's).
         const PROMOTE_BYTES: u64 = 64 << 20;
+        // Each change also rebuilds every descriptor that holds the texture.
+        // Bound small-texture bursts independently of their upload byte count.
+        const MAX_CHANGES_PER_DIRECTION: u64 = 96;
         // (Stage 3 of direct bind: binds stamp what they read in the mirror of the ids'
         // heap; the mirror of the title's heap, passed over only for the hand-written
         // kernels that read it, has no stamps and regulates nothing.)
@@ -2496,6 +2515,17 @@ impl Mirror {
         if budget == 0 {
             return;
         }
+        let reduced = super::stats::reduce_background();
+        let sliced = kept_slice::sliced(frame);
+        // Rotating slices must still advance every frame; only space out full scans.
+        // Rebalancing existing detail is optional. New descriptors, uploads for
+        // actual draws, stale contents and released resources still run every frame.
+        if reduced && !sliced && textures::effective_filled_bytes() < budget
+            && slots.last_regulation.is_some_and(|last| frame.wrapping_sub(last) < 4)
+        {
+            return;
+        }
+        slots.last_regulation = Some(frame);
         let mut wanted: Vec<(u32, u64, usize)> = Vec::new();
         // Small ones no draw is known to read (made, bytes at the cap, key).
         let mut unread: Vec<(u32, u64, usize)> = Vec::new();
@@ -2504,7 +2534,6 @@ impl Mirror {
         let (mut demoted, mut hot_bytes, mut hot) = (0u64, 0u64, 0u64);
         // (`XH_GPU_KEPT_SLICE`: an eighth of the held textures a frame, and those an
         // event named, unless memory is pressed: `kept_slice`.)
-        let sliced = kept_slice::sliced(frame);
         let check = kept_slice::mode() == kept_slice::Mode::Check;
         let events = if sliced || check { kept_slice::events(frame) } else { Default::default() };
         for (&key, held) in &slots.by_texture {
@@ -2536,12 +2565,12 @@ impl Mirror {
             let read = held.slots.iter().filter_map(|&s| self.used.get(s as usize)).map(|u| u.load(Relaxed)).max().unwrap_or(0).max(t.drawn_frame());
             if t.is_demoted() {
                 demoted += 1;
-                if read != 0 && frame.saturating_sub(read) <= 2 {
+                if read != 0 && frame.saturating_sub(read) <= if reduced { 4 } else { 2 } {
                     if check && !visited {
                         kept_slice::deferred(kept_slice::D_PROMOTE);
                     }
                     wanted.push((read, t.full_bytes(), key));
-                } else {
+                } else if !reduced {
                     unread.push((t.last_use_frame(), t.full_bytes(), key));
                 }
             } else if read != 0 && frame.saturating_sub(read) < COLD_FRAMES {
@@ -2560,7 +2589,7 @@ impl Mirror {
         wanted.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         let (mut promoted, mut promoted_bytes, mut short, mut promoted_unread) = (0u64, 0u64, 0u64, 0u64);
         for &(_, bytes, key) in &wanted {
-            if bytes > room || promoted_bytes >= PROMOTE_BYTES {
+            if bytes > room || promoted >= MAX_CHANGES_PER_DIRECTION || promoted_bytes >= PROMOTE_BYTES {
                 short += bytes;
                 continue;
             }
@@ -2584,7 +2613,7 @@ impl Mirror {
             let mut spare = spare;
             unread.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
             for &(_, bytes, key) in &unread {
-                if promoted_bytes >= PROMOTE_BYTES {
+                if promoted >= MAX_CHANGES_PER_DIRECTION || promoted_bytes >= PROMOTE_BYTES {
                     break;
                 }
                 if bytes > spare {
@@ -2602,13 +2631,13 @@ impl Mirror {
         // promotions at most: the rest is asked for again), and back under
         // the budget if it is passed.
         let over = if effective >= budget { effective - budget / 100 * 92 } else { 0 };
-        let need = if room >= PROMOTE_BYTES { 0 } else { short.min(PROMOTE_BYTES) } + over;
+        let need = reclaim_for_promotions(short, room, PROMOTE_BYTES) + over;
         let (mut demotions, mut freed) = (0u64, 0u64);
         if need != 0 && (slots.evict_checked_frame == 0 || frame >= slots.evict_checked_frame.saturating_add(6)) {
             slots.evict_checked_frame = frame;
             cold.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(b.2.cmp(&a.2)));
             for &(_, _, bytes, key) in &cold {
-                if freed >= need {
+                if freed >= need || (demotions >= MAX_CHANGES_PER_DIRECTION && freed >= over) {
                     break;
                 }
                 if slots.by_texture.get(&key).is_some_and(|held| held.texture.demote()) {
@@ -2628,7 +2657,7 @@ impl Mirror {
                 wanted = wanted.len(),
                 promoted,
                 of_which_unread = promoted_unread,
-                small_unread = unread.len(),
+                small_unread = demoted.saturating_sub(wanted.len() as u64),
                 promoted_mb = promoted_bytes >> 20,
                 not_promoted_mb = short >> 20,
                 cold = cold.len(),
@@ -3638,7 +3667,7 @@ impl Mirror {
                             texture.ensure_non_volatile();
                         }
                         if !self.ids || !super::direct::picking_live() || super::direct::id_eager_live(index) || texture.stale() || texture.written_piecewise() {
-                            texture.for_draw();
+                            texture.prepare_for_sampling();
                         }
                         if *writes {
                             texture.host_wrote();
@@ -4091,7 +4120,8 @@ impl Mirror {
                 if texture.gone() || texture.remake() || texture.is_evicted() {
                     return false;
                 }
-                texture.touch_use(super::stats::C.frames.load(Relaxed) as u32);
+                // Mirroring a descriptor preserves its lifetime but is not a draw.
+                texture.touch_activity(super::stats::C.frames.load(Relaxed) as u32);
                 if *writes {
                     texture.host_wrote();
                     super::texback::note(texture);
@@ -6390,6 +6420,11 @@ fn kept_look() -> bool {
 /// Host textures the view heap's entries keep ([`Mirror::look_at_held`]).
 pub(crate) static HELD: AtomicU64 = AtomicU64::new(0);
 
+/// Space missing for the next frame's promotion batch after using the remaining headroom.
+fn reclaim_for_promotions(waiting: u64, room: u64, batch_bytes: u64) -> u64 {
+    waiting.min(batch_bytes).saturating_sub(room)
+}
+
 /// `XH_GPU_REGULATE_EARLY` (off by default; `1`, or `check`): in
 /// [`Mirror::regulate_by_use`], whether a texture that is not demoted is hot
 /// (read within the cold frames) is decided at the first of its stamps that says
@@ -6469,9 +6504,9 @@ pub(crate) mod regulate_early {
 /// set. `check`: the full walk, and what it did to textures the slice would not have
 /// visited this frame counted by kind (each at most seven frames late then).
 pub(crate) mod kept_slice {
-    use std::collections::HashSet;
+    use super::IdSet;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, LazyLock, Mutex};
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub(crate) enum Mode {
@@ -6523,7 +6558,7 @@ pub(crate) mod kept_slice {
     }
 
     /// Whether the sliced walk visits a texture in frame `frame`.
-    pub(crate) fn visits(key: usize, frame: u32, read: bool, resident: u32, events: &HashSet<usize>) -> bool {
+    pub(crate) fn visits(key: usize, frame: u32, read: bool, resident: u32, events: &IdSet) -> bool {
         slice_of(key) == u64::from(frame) % SLICES || !read || resident == u32::MAX || events.contains(&key)
     }
 
@@ -6536,22 +6571,41 @@ pub(crate) mod kept_slice {
 
     /// Textures events named, for the frame they are taken in (the first walk of a
     /// frame takes all named so far; the others of that frame see the same set).
-    static NAMED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-    static TAKEN: Mutex<(u32, Option<Arc<HashSet<usize>>>)> = Mutex::new((0, None));
-
-    /// An event names texture `key` (`textures::kept_events::named`).
-    pub(crate) fn named(key: usize) {
-        NAMED.lock().unwrap_or_else(|e| e.into_inner()).push(key);
+    #[derive(Default)]
+    struct EventQueue {
+        pending: IdSet,
+        queued: u64,
+        published: Option<(u32, Arc<IdSet>)>,
     }
 
-    pub(crate) fn events(frame: u32) -> Arc<HashSet<usize>> {
-        let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
-        if taken.0 != frame.wrapping_add(1) || taken.1.is_none() {
-            let named = std::mem::take(&mut *NAMED.lock().unwrap_or_else(|e| e.into_inner()));
-            EVENTS.fetch_add(named.len() as u64, Relaxed);
-            *taken = (frame.wrapping_add(1), Some(Arc::new(named.into_iter().collect())));
+    impl EventQueue {
+        fn name(&mut self, key: usize) {
+            self.pending.insert(key);
+            self.queued += 1;
         }
-        taken.1.clone().unwrap_or_default()
+
+        fn publish(&mut self, frame: u32) -> Arc<IdSet> {
+            if let Some((published_frame, keys)) = &self.published
+                && *published_frame == frame
+            {
+                return Arc::clone(keys);
+            }
+            let keys = Arc::new(std::mem::take(&mut self.pending));
+            EVENTS.fetch_add(std::mem::take(&mut self.queued), Relaxed);
+            UNIQUE_EVENTS.fetch_add(keys.len() as u64, Relaxed);
+            self.published = Some((frame, Arc::clone(&keys)));
+            keys
+        }
+    }
+
+    static QUEUE: LazyLock<Mutex<EventQueue>> = LazyLock::new(Mutex::default);
+
+    pub(crate) fn named(key: usize) {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).name(key);
+    }
+
+    pub(crate) fn events(frame: u32) -> Arc<IdSet> {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).publish(frame)
     }
 
     pub(crate) const D_GONE: usize = 0;
@@ -6560,6 +6614,7 @@ pub(crate) mod kept_slice {
     pub(crate) const D_LOOK: usize = 3;
     pub(crate) const D_PROMOTE: usize = 4;
     static DEFERRED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    static UNIQUE_EVENTS: AtomicU64 = AtomicU64::new(0);
     static EVENTS: AtomicU64 = AtomicU64::new(0);
     static PRESSED_FRAMES: AtomicU64 = AtomicU64::new(0);
 
@@ -6570,8 +6625,9 @@ pub(crate) mod kept_slice {
     pub(crate) fn line() -> String {
         let d = |i: usize| DEFERRED[i].load(Relaxed);
         format!(
-            "slice_events={} slice_pressed_frames={} slice_deferred(gone,again,clamp,look,promote)=[{}, {}, {}, {}, {}]",
+            "slice_events={} slice_unique_events={} slice_pressed_frames={} slice_deferred(gone,again,clamp,look,promote)=[{}, {}, {}, {}, {}]",
             EVENTS.load(Relaxed),
+            UNIQUE_EVENTS.load(Relaxed),
             PRESSED_FRAMES.load(Relaxed),
             d(D_GONE),
             d(D_AGAIN),
@@ -6586,8 +6642,27 @@ pub(crate) mod kept_slice {
         use super::*;
 
         #[test]
+        fn burst_coalesces_and_post_snapshot_events_survive() {
+            let mut queue = EventQueue::default();
+            for i in 0..512_490 {
+                queue.name(0x1000 + (i % 4096) * 64);
+            }
+            assert_eq!(queue.pending.len(), 4096);
+            let first = queue.publish(u32::MAX);
+            assert!((0..4096).all(|i| first.contains(&(0x1000 + i * 64))));
+            queue.name(0x1000);
+            queue.name(0x1001);
+            assert!(Arc::ptr_eq(&first, &queue.publish(u32::MAX)));
+            let next = queue.publish(0);
+            assert_eq!(next.len(), 2);
+            assert!(next.contains(&0x1000) && next.contains(&0x1001));
+            assert!(!first.contains(&0x1001));
+            assert!(queue.publish(1).is_empty());
+        }
+
+        #[test]
         fn every_texture_is_visited_once_in_eight_frames_and_events_at_once() {
-            let none = HashSet::new();
+            let none = IdSet::default();
             for i in 0..2000usize {
                 let key = 0x6000_0000_0000 + i * 0x1c0;
                 let frames: Vec<u32> = (100..108).filter(|&f| visits(key, f, true, 0, &none)).collect();
@@ -6895,6 +6970,15 @@ mod tests {
             layout: 0,
             flags,
         }
+    }
+
+    #[test]
+    fn promotion_backlog_only_reclaims_missing_headroom() {
+        // Units are MiB. A backlog may come from the work limit alone.
+        assert_eq!(reclaim_for_promotions(40, 48, 64), 0);
+        assert_eq!(reclaim_for_promotions(100, 48, 64), 16);
+        assert_eq!(reclaim_for_promotions(17, 0, 64), 17);
+        assert_eq!(reclaim_for_promotions(100, 0, 64), 64);
     }
 
     #[test]

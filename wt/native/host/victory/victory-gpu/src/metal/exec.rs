@@ -1722,7 +1722,8 @@ impl Run<'_> {
             // `XH_GPU_UPSCALER=native`: the title's picture as it rendered it, copied across.
             super::metalfx::copy(host, commands, upscale, color.texture(), output.texture(), frame)
         } else {
-            super::metalfx::upscale(host, commands, upscale, color.texture(), depth.as_ref().map(|d| d.texture()), motion.as_ref().map(|m| m.texture()), output.texture(), frame)
+            let reactive = of(upscale.reactive);
+            super::metalfx::upscale(host, commands, upscale, color.texture(), depth.as_ref().map(|d| d.texture()), motion.as_ref().map(|m| m.texture()), reactive.as_ref().map(|r| r.texture()), output.texture(), frame)
         };
         if done {
             output.host_wrote();

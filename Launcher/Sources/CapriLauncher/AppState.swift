@@ -145,11 +145,9 @@ final class AppState: ObservableObject {
 
     var activePresetName: String? {
         for preset in EnvCatalog.presets where preset.renderMode == config.renderMode {
-            var expected = EnvCatalog.recommendedValues()
-            for (k, v) in preset.overrides {
-                expected[k] = v
-            }
+            let expected = EnvCatalog.values(for: preset)
             let matchesAll = EnvCatalog.all.allSatisfy { def in
+                if def.key == "XH_GPU_FRAMEGEN" && preset.id != EnvCatalog.native15.id { return true }
                 let cur = config.envValues[def.key] ?? def.recommendedValue
                 let exp = expected[def.key] ?? def.recommendedValue
                 return cur == exp
@@ -162,17 +160,11 @@ final class AppState: ObservableObject {
     }
 
     func resetAllToRecommended() {
-        config.envValues = EnvCatalog.recommendedValues()
-        config.renderMode = .lit
-        showBanner("Applied Preset: M4 Air 16GB", detail: "Restored the M4 Air 16GB settings (44% render scale → MetalFX, Metal RT, world at real speed).", isError: false)
+        applyPreset(EnvCatalog.hardwarePreset)
     }
 
     func applyPreset(_ preset: LauncherPreset) {
-        var values = EnvCatalog.recommendedValues()
-        for (k, v) in preset.overrides {
-            values[k] = v
-        }
-        config.envValues = values
+        config.envValues.merge(EnvCatalog.values(for: preset).filter { $0.key != "XH_GPU_FRAMEGEN" || preset.id == EnvCatalog.native15.id }) { _, new in new }
         config.renderMode = preset.renderMode
         showBanner("Applied Preset: \(preset.name)", detail: preset.subtitle, isError: false)
     }
@@ -455,10 +447,10 @@ final class AppState: ObservableObject {
 
     private static func summary(of outcome: ShaderWarmupService.Outcome) -> WarmupSummary {
         switch outcome {
-        case .finished(let seconds, let pipelines, let passes):
+        case .finished(let seconds, let pipelines, let failures, let passes):
             return WarmupSummary(
-                title: "Shaders prepared",
-                detail: "\(pipelines) shader pipelines made ready in \(time(seconds))\(passes > 1 ? " over \(passes) starts of the game (the earlier ones ended while compiling, which is expected on a first run)" : ""). The start of the game will not have to compile them while you play; places first seen later still compile theirs at first sight.",
+                title: "Startup warm-up finished",
+                detail: "\(pipelines) prepared, \(failures) unsupported or failed in \(time(seconds)) over \(passes) game start(s). New render-pass formats can still require compilation.",
                 isError: false
             )
         case .stopped(let seconds, let pipelines):
@@ -472,7 +464,7 @@ final class AppState: ObservableObject {
         case .endedEarly(let seconds, let pipelines, let passes, let lastLine):
             return WarmupSummary(
                 title: "The pass ended early",
-                detail: "The game stopped by itself in each of \(passes) start\(passes == 1 ? "" : "s") (\(time(seconds)) in all) with \(pipelines) shader pipelines ready (they are kept). Preparing again continues from there." + (lastLine.isEmpty ? "" : " The last ending: \(lastLine)"),
+                detail: "\(pipelines) pipeline descriptions prepared over \(passes) start(s) in \(time(seconds)). \(lastLine)",
                 isError: pipelines == 0
             )
         case .failed(let message):

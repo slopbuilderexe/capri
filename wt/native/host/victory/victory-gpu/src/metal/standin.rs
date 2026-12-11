@@ -144,19 +144,31 @@ pub(crate) fn sanitize_far_depth(host: &Host, commands: &ProtocolObject<dyn MTLC
     encoder.endEncoding();
 }
 
-/// Pixel programs (`PS_RemapDepth_*`) that attempt to remap the main depth
-/// buffer in-place (`DepthWrite=true, DepthFunc=ALWAYS`, 0 color targets)
-/// during first-person / in-car phone rendering, reading a `1x1` zeroed SRV
-/// on Metal and overwriting the entire `Depth32Float_Stencil8` scene depth
-/// with `0.0` (which causes `CS_DepthProcessingHBO` to classify every pixel
-/// as sky and blacks out the phone screen). Controlled by
-/// `XH_GPU_SKIP_REMAP_DEPTH` (default on; set `0` to disable).
-pub(crate) fn skip_remap_depth(hash: &str) -> bool {
+/// A missing depth input on this pass can overwrite scene depth with zero.
+pub(super) fn guard_remap_depth(hash: &str) -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    let on = *ENABLED.get_or_init(|| {
+    hash == "f3860f1588999479" && *ENABLED.get_or_init(|| {
         std::env::var("XH_GPU_SKIP_REMAP_DEPTH").map(|v| v.trim() != "0").unwrap_or(true)
-    });
-    on && matches!(hash, "f3860f1588999479")
+    })
+}
+
+pub(super) fn check_remap_input(
+    size: (usize, usize),
+    stand_in: bool,
+    aliases_target: bool,
+    bound_id: u64,
+    view_id: u64,
+) -> Result<(), &'static str> {
+    if bound_id == 0 || bound_id != view_id {
+        return Err("depth remap input is unresolved");
+    }
+    if stand_in || size.0 <= 1 || size.1 <= 1 {
+        return Err("depth remap input is a placeholder or too small");
+    }
+    if aliases_target {
+        return Err("depth remap would sample its depth attachment");
+    }
+    Ok(())
 }
 
 /// `XH_GPU_STANDIN=0`: no stand-ins (the programs are skipped, as before).
@@ -371,8 +383,16 @@ mod dispatch_cost {
     }
 
     #[test]
-    fn skip_remap_depth_matches_known_hash() {
-        assert!(skip_remap_depth("f3860f1588999479"));
-        assert!(!skip_remap_depth("0000000000000000"));
+    fn remap_depth_rechecks_source_when_phone_opens_and_closes() {
+        assert!(!guard_remap_depth("0000000000000000"));
+        for size in [(764, 480), (1718, 1080)] {
+            assert!(check_remap_input(size, false, false, 11, 11).is_ok());
+            assert!(check_remap_input((1, 1), false, false, 12, 12).is_err());
+            assert!(check_remap_input(size, false, false, 0, 12).is_err());
+            assert!(check_remap_input(size, true, false, 12, 12).is_err());
+            assert!(check_remap_input(size, false, true, 12, 12).is_err());
+            assert!(check_remap_input(size, false, false, 12, 13).is_err());
+            assert!(check_remap_input(size, false, false, 13, 13).is_ok());
+        }
     }
 }

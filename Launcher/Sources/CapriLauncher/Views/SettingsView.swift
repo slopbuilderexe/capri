@@ -124,7 +124,7 @@ struct SettingsView: View {
                     Button {
                         appState.applyPreset(preset)
                     } label: {
-                        Text("\(preset.name) — \(preset.subtitle)")
+                        Text((preset.id == EnvCatalog.hardwarePreset.id ? "This Mac · " : "") + preset.name + " — " + preset.subtitle)
                     }
                 }
             } label: {
@@ -396,19 +396,20 @@ struct SettingsView: View {
         case .renderScale:
             // With the upscaler off the game renders at the screen resolution: nothing to choose.
             let native = DisplayInfo.isNative(appState.envValue(for: "XH_GPU_UPSCALER"))
-            let scale = native ? 1.0 : DisplayInfo.renderScale(current)
-            let inside = DisplayInfo.renderSize(output: DisplayInfo.outputSize(appState.envValue(for: "XH_TITLE_OUTPUT")), scale: scale)
+            let plan = DisplayInfo.renderPlan(appState.config.envValues)
+            let scale = plan.scale
+            let inside = DisplayInfo.renderSize(output: plan.output, scale: scale)
             HStack(spacing: 8) {
                 Slider(
                     value: Binding(
                         get: { scale },
                         set: { appState.setEnvValue(String(format: "%.2f", $0), for: def.key) }
                     ),
-                    in: 0.34...1.0,
+                    in: 0.25...max(0.26, plan.maxScale),
                     step: 0.01
                 )
                 .frame(width: 120)
-                .disabled(native)
+                .disabled(native || plan.maxScale <= 0.25)
                 .opacity(native ? 0.45 : 1.0)
 
                 Text("\(Int((scale * 100).rounded()))% · \(inside.width)x\(inside.height)")

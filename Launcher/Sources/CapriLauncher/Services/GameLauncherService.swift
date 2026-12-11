@@ -241,6 +241,17 @@ enum GameLauncherService {
             }
         }
 
+        // Validate the final environment so saved scales and custom overrides use
+        // the same resource limits as the two launcher controls.
+        let requestedOutput = DisplayInfo.outputSize(env["XH_TITLE_OUTPUT"] ?? "")
+        let resolution = DisplayInfo.renderPlan(env)
+        if resolution.output != requestedOutput {
+            env["XH_TITLE_OUTPUT"] = "\(resolution.output.width)x\(resolution.output.height)"
+        }
+        if resolution.scale != DisplayInfo.renderScale(env["XH_TITLE_RENDER_SCALE"] ?? "") {
+            env["XH_TITLE_RENDER_SCALE"] = String(resolution.scale)
+        }
+
         // Recording / Log setup
         let logPath: String
         var runDirPath: String? = nil

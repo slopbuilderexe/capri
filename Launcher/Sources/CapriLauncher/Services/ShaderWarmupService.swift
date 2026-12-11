@@ -25,6 +25,7 @@ enum ShaderStore {
         /// The runtime the pass ran with: shaders are prepared per runtime build.
         var runtime: String
         var finished: Bool
+        var fullWarmup: Bool?
         /// How many times the game was started for it (absent in markers of earlier builds).
         var passes: Int?
         /// Passes the game ended by itself, and what the last such ending was.
@@ -141,7 +142,7 @@ enum ShaderStore {
     static func state(binaryPath: String?) -> State {
         guard let marker = marker() else { return .notPrepared }
         if let binaryPath, marker.runtime != runtimeIdentity(binaryPath: binaryPath) { return .otherRuntime }
-        return marker.finished ? .prepared(marker.preparedAt) : .partly(marker.preparedAt)
+        return marker.finished && marker.fullWarmup == true ? .prepared(marker.preparedAt) : .partly(marker.preparedAt)
     }
 }
 
@@ -186,7 +187,7 @@ enum ShaderWarmupService {
     }
 
     enum Outcome {
-        case finished(seconds: Int, pipelines: Int, passes: Int)
+        case finished(seconds: Int, pipelines: Int, failures: Int, passes: Int)
         case stopped(seconds: Int, pipelines: Int)
         /// The game ended by itself before the time was up, in every start made.
         case endedEarly(seconds: Int, pipelines: Int, passes: Int, lastLine: String)
@@ -217,6 +218,19 @@ enum ShaderWarmupService {
     }
 
     /// Runs the whole task on the calling thread (not the main one).
+    /// Older runtimes accept the environment flag silently and never publish
+    /// warm-up counters. Check for the protocol in the executable before launch.
+    static func reportingRuntime(selected: String, bundled: String?) -> String? {
+        let record = Data("capri_warm_processed=".utf8)
+        for path in [selected, bundled].compactMap({ $0 }) {
+            guard FileManager.default.isExecutableFile(atPath: path),
+                  let binary = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
+                  binary.range(of: record) != nil else { continue }
+            return path
+        }
+        return nil
+    }
+
     static func run(
         config: LauncherConfig,
         report: RomValidationReport?,
@@ -239,6 +253,11 @@ enum ShaderWarmupService {
         // The pass itself.
         var quiet = config
         quiet.recordNextRun = false
+        let selected = GameLauncherService.runtimePath(config: quiet, report: report, rootURL: URL(fileURLWithPath: dump))
+        guard let runtime = reportingRuntime(selected: selected, bundled: BundledRuntime.inspect().xhostPath) else {
+            return .failed("The selected runtime cannot report shader warm-up progress. Open the updated Capri.app or select its xhost in Settings.")
+        }
+        quiet.xhostBinaryPath = runtime
         let plan: LaunchPlan
         do {
             plan = try GameLauncherService.buildPlan(config: quiet, report: report, runNameOverride: "warmup")
@@ -267,6 +286,9 @@ enum ShaderWarmupService {
         env["XH_CONTROLLER"] = "0"
         env["XH_KEYS"] = keys
         env["XH_STATS"] = "5"
+        env["XH_GPU_FULL_WARMUP"] = "1"
+        env["XH_GPU_DRAWN_PREBUILD_MAX"] = String(UInt64.max)
+        env["XH_GPU_WIREFRAME"] = "0"
         env["XH_GPU_FRAMEGEN"] = "off"
         // Use most CPU cores + P-core prewarm boost during headless shader warmup so
         // compilation finishes ~2x faster without affecting in-game thermal defaults.
@@ -287,10 +309,12 @@ enum ShaderWarmupService {
         var pass = 0
         var restarts = 0
         var stalls = 0
-        var note = ""
+        var note = runtime == selected ? "" : "Using the bundled xhost for shader preparation because the selected runtime lacks progress reporting."
         var ending = ""
         var stoppedByUser = false
         var ranItsTime = false
+        var finalFailures = 0
+        var passPrepared = 0
 
         while pass < maxPasses {
             pass += 1
@@ -306,6 +330,11 @@ enum ShaderWarmupService {
             }
             defer { try? log.close() }
 
+            guard let telemetry = try? FileHandle(forReadingFrom: logURL) else {
+                return .failed("Could not open the warm-up progress log.")
+            }
+            defer { try? telemetry.close() }
+            var remainder = Data()
             let drawnBefore = ShaderStore.drawnListEntries()
             let process = Process()
             process.executableURL = URL(fileURLWithPath: plan.binaryPath)
@@ -324,41 +353,55 @@ enum ShaderWarmupService {
             setRunning(process.processIdentifier)
             let started = Date()
             var passPipelines = 0
-            var lastDrawnCount = drawnBefore
+            var processed = 0
+            var failures = 0
+            var submitted = 0
             var lastGrowthAt = started
             var convergedEarly = false
+            var endedByLauncher = false
             while process.isRunning {
                 Thread.sleep(forTimeInterval: 1.0)
                 let now = Date()
                 let elapsed = Int(now.timeIntervalSince(started))
                 let text = cleaned(tail(logURL: logURL))
-                let curPipelines = pipelinesUsed(in: text)
-                let curDrawn = ShaderStore.drawnListEntries()
-                if curPipelines > passPipelines || curDrawn > lastDrawnCount {
-                    passPipelines = max(passPipelines, curPipelines)
-                    lastDrawnCount = max(lastDrawnCount, curDrawn)
+                let counts = readCounts(from: telemetry, remainder: &remainder)
+                if let counts, counts.processed > processed || counts.started > submitted {
+                    submitted = counts.started
+                    processed = counts.processed
+                    failures = counts.failed
+                    passPipelines = processed - failures
                     lastGrowthAt = now
                 }
+                let drained = processed > 0 && processed == submitted
+                // Leave time for the scripted menu inputs (through 75 s) to
+                // reveal another batch, even if the first batch finishes early.
+                let wait = max(120 - elapsed, 45 - Int(now.timeIntervalSince(lastGrowthAt)), 0)
+                let detail = submitted == 0 ? "Waiting for the first pipeline…" :
+                    (drained ? "\(processed) processed · \(failures) failed · waiting up to \(wait)s for more" :
+                        "\(processed) processed · \(submitted - processed) in progress · \(failures) failed")
                 progress(Progress(
                     stage: .warming,
-                    fraction: base + (0.98 - base) * min(1.0, Double(elapsed) / Double(cap)),
-                    detail: passPipelines > 0 ? "\(passPipelines) shader pipelines ready" : "Starting the game unseen…",
+                    fraction: base + (0.98 - base) * min(1.0, Double(processed) / Double(max(1, submitted))),
+                    detail: detail,
                     elapsed: elapsed,
-                    cap: cap,
+                    cap: 0,
                     pipelines: max(pipelines, passPipelines),
                     pass: pass,
                     note: note,
                     logLines: terminalLines(text)
                 ))
                 if isCancelled() { stoppedByUser = true }
-                // Early completion: once in-world (>=1200 pipelines) and at least 120 s elapsed,
-                // stop cleanly after 45 s with no new pipelines instead of idling to 420 s.
-                if elapsed >= 120 && passPipelines >= 1200 && now.timeIntervalSince(lastGrowthAt) >= 45.0 {
+                if drained && wait == 0 && !stoppedByUser {
+                    endedByLauncher = true
                     convergedEarly = true
+                    finalFailures = failures
+                    ending = "\(processed) processed, \(failures) unsupported or failed."
                     end(process)
                     break
                 }
-                if stoppedByUser || elapsed >= cap {
+                if stoppedByUser || now.timeIntervalSince(lastGrowthAt) >= Double(cap) {
+                    endedByLauncher = true
+                    ending = "No compilation progress for \(cap) seconds."
                     end(process)
                     break
                 }
@@ -367,12 +410,13 @@ enum ShaderWarmupService {
             setRunning(0)
             let passSeconds = Int(Date().timeIntervalSince(started))
             let text = cleaned(tail(logURL: logURL))
-            passPipelines = max(passPipelines, pipelinesUsed(in: text))
+            if let counts = readCounts(from: telemetry, remainder: &remainder) { passPipelines = max(passPipelines, counts.processed - counts.failed) }
             let gained = passPipelines > pipelines || ShaderStore.drawnListEntries() > drawnBefore
             pipelines = max(pipelines, passPipelines)
 
             if stoppedByUser { break }
-            if convergedEarly || passSeconds >= cap - 2 { ranItsTime = true; break }
+            if convergedEarly { passPrepared = passPipelines; ranItsTime = true; break }
+            if endedByLauncher { break }
 
             // The game ended by itself. Start it again while that still adds something.
             restarts += 1
@@ -399,7 +443,8 @@ enum ShaderWarmupService {
                 seconds: seconds,
                 pipelines: pipelines,
                 runtime: ShaderStore.runtimeIdentity(binaryPath: plan.binaryPath),
-                finished: ranItsTime,
+                finished: ranItsTime && finalFailures == 0,
+                fullWarmup: true,
                 passes: pass,
                 restarts: restarts,
                 lastEnding: ending.isEmpty ? nil : ending
@@ -409,7 +454,7 @@ enum ShaderWarmupService {
         if !ranItsTime {
             return .endedEarly(seconds: seconds, pipelines: pipelines, passes: pass, lastLine: ending.isEmpty ? lastLine(logURL: logURL) : ending)
         }
-        return .finished(seconds: seconds, pipelines: pipelines, passes: pass)
+        return .finished(seconds: seconds, pipelines: passPrepared, failures: finalFailures, passes: pass)
     }
 
     /// Why the game ended by itself, from its log.
@@ -481,11 +526,31 @@ enum ShaderWarmupService {
         return String(decoding: data, as: UTF8.self)
     }
 
-    /// The runtime's own count of the shader pipelines the game has drawn with so far
-    /// (its statistics line, written every few seconds).
-    static func pipelinesUsed(in text: String) -> Int {
-        guard let range = text.range(of: "pipelines_used_so_far=", options: .backwards) else { return 0 }
-        return Int(text[range.upperBound...].prefix { $0.isNumber }) ?? 0
+    /// Consume complete records even when unrelated runtime output fills the UI log tail.
+    static func readCounts(from file: FileHandle, remainder: inout Data) -> (processed: Int, failed: Int, started: Int)? {
+        var latest: (processed: Int, failed: Int, started: Int)?
+        while let chunk = try? file.read(upToCount: 128 * 1024), !chunk.isEmpty {
+            remainder.append(chunk)
+            guard let newline = remainder.lastIndex(of: 10) else { continue }
+            if let counts = warmCounts(in: String(decoding: remainder[...newline], as: UTF8.self)) {
+                latest = counts
+            }
+            remainder.removeSubrange(...newline)
+        }
+        return latest
+    }
+
+    static func warmCounts(in text: String) -> (processed: Int, failed: Int, started: Int)? {
+        for line in text.split(separator: "\n").reversed() where line.hasPrefix("capri_warm_processed=") {
+            let fields = line.split(separator: " ")
+            guard fields.count == 3, fields[1].hasPrefix("capri_warm_failed="), fields[2].hasPrefix("capri_warm_started="),
+                  let total = Int(fields[0].dropFirst("capri_warm_processed=".count)),
+                  let failed = Int(fields[1].dropFirst("capri_warm_failed=".count)),
+                  let started = Int(fields[2].dropFirst("capri_warm_started=".count)),
+                  started >= total, total >= failed, failed >= 0 else { continue }
+            return (total, failed, started)
+        }
+        return nil
     }
 
     private static func lastLine(logURL: URL) -> String {

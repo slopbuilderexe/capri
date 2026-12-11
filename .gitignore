@@ -1,2 +1,9 @@
 .claude/
 .build/
+
+# Local macOS and build outputs
+.DS_Store
+/.fexcore/
+/Capri.app/
+/Capri.app.zip
+/tools/Metal-Benchmark-Results.txt

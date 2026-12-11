@@ -121,7 +121,7 @@ pub(crate) struct HostTexture {
     demoted: bool,
     can_demote: bool,
     full_bytes: u64,
-    /// The frame a draw last read it in ([`Self::for_draw`], [`Self::touch_use`]);
+    /// The frame a draw last read it in ([`Self::touch_use`]);
     /// unlike `last_use_frame`, not set by an upload.
     drawn: std::sync::atomic::AtomicU32,
     /// The levels the title's memory holds are no longer the ones the host
@@ -322,6 +322,9 @@ fn used_only() -> bool {
 
 /// Bytes of title memory read for uploads, and bytes of the whole textures
 /// that were not read ([`used_only`]).
+/// Logical bytes detiled directly into CPU-visible Metal staging for private textures.
+pub(crate) static SHARED_STAGING_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SHARED_STAGING_BATCHES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static UPLOAD_READ: AtomicU64 = AtomicU64::new(0);
 pub(crate) static UPLOAD_NOT_READ: AtomicU64 = AtomicU64::new(0);
 
@@ -2166,9 +2169,13 @@ impl HostTexture {
         self.last_use_frame.load(Relaxed)
     }
 
+    pub(crate) fn touch_activity(&self, frame: u32) {
+        self.last_use_frame.store(frame, Relaxed);
+    }
+
     /// Marks this texture as actively used in `frame` (protects it from LRU eviction).
     pub(crate) fn touch_use(&self, frame: u32) {
-        self.last_use_frame.store(frame, Relaxed);
+        self.touch_activity(frame);
         self.drawn.store(frame.max(1), Relaxed);
     }
 
@@ -2560,14 +2567,15 @@ impl HostTexture {
         }
     }
 
-    pub(crate) fn for_draw(&self) {
+    /// Refresh the sampled contents. Heap scans use this path too; only the
+    /// actual table bind may stamp a texture as drawn for mip promotion.
+    pub(crate) fn prepare_for_sampling(&self) {
         if self.host_only || self.host_wrote_flag.load(Relaxed) {
             return;
         }
         let frame = super::stats::C.frames.load(Relaxed) as u32;
         self.seen.store(frame, Relaxed);
-        self.last_use_frame.store(frame, Relaxed);
-        self.drawn.store(frame.max(1), Relaxed);
+        self.touch_activity(frame);
         self.try_schedule_upgrade();
         // Lock-free fast path: already checked and current this frame.
         if !self.stale_flag.load(Relaxed) && self.last_draw_frame.load(Relaxed) == frame {
@@ -2583,7 +2591,7 @@ impl HostTexture {
         super::stats::add(&super::stats::C.upload_micros, started.elapsed().as_micros() as u64);
     }
 
-    /// As [`Self::for_draw`], for the heap mirror's once-a-frame look at
+    /// As [`Self::prepare_for_sampling`], for the heap mirror's once-a-frame look at
     /// every texture an entry keeps (`heaps::look_at_kept`): no draw is
     /// known to read the texture in this frame, so a small texture that may
     /// be written piece by piece is not read whole in every frame for it
@@ -2644,6 +2652,11 @@ impl HostTexture {
                 static SPENT: (AtomicU64, AtomicU64) = (AtomicU64::new(u64::MAX), AtomicU64::new(0));
                 static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
                 let budget = *BUDGET.get_or_init(|| std::env::var("XH_GPU_KEPT_UPLOAD_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(50) * 1000);
+                // Keep background uploads progressing when the real-frame target is
+                // missed. Explicitly bound textures still upload immediately below.
+                let budget = if super::stats::reduce_background() {
+                    if budget == 0 { 2_000 } else { budget.min(2_000) }
+                } else { budget };
                 if SPENT.0.swap(u64::from(frame), Relaxed) != u64::from(frame) {
                     SPENT.1.store(0, Relaxed);
                 }
@@ -3117,7 +3130,7 @@ impl HostTexture {
                 && let Some(src_view) = super::arena::lookup_or_wrap(host, self.memory, have)
             {
                 // Keep `state.print` in sync for `written_piecewise()` textures
-                // checked synchronously by `for_draw()` (e.g. Bink2 video planes,
+                // checked synchronously by `prepare_for_sampling()` (e.g. Bink2 video planes,
                 // glyph atlases, CPU occluder depth). Computed before GPU detile
                 // so a concurrent title write can never be missed.
                 let cpu_print = if precomputed_print.is_some() {
@@ -3235,63 +3248,66 @@ impl HostTexture {
             let row = mip.width as usize * element;
             let image = row * mip.height as usize;
             let (w, h, d) = self.level_size(level - self.skip);
-            for slice in 0..self.slices {
-                linear.clear();
-                linear.resize(image * mip.depth as usize, 0);
-                layout.detile(&tiled, level, slice, &mut linear, row, image).map_err(|_| "detiling failed")?;
-                let tex = self.texture();
-                if objc2_metal::MTLResource::storageMode(&*tex.0) == MTLStorageMode::Private {
-                    #[cfg(test)]
-                    let host = super::test_host();
-                    #[cfg(not(test))]
-                    let host = super::host();
-                    let Some(host) = host else { return Err("no host for private texture upload") };
-                    let Some(staging) = (unsafe {
-                        host.device.newBufferWithBytes_length_options(
-                            NonNull::new_unchecked(linear.as_mut_ptr().cast()),
-                            linear.len(),
-                            MTLResourceOptions::StorageModeShared,
-                        )
-                    }) else {
-                        return Err("no staging buffer for private texture upload");
-                    };
-                    if let Some(cmd) = host.queue.commandBuffer()
-                        && let Some(blit) = cmd.blitCommandEncoder()
-                    {
+            let bytes = image.checked_mul(mip.depth as usize).ok_or("texture level too large")?;
+            let tex = self.texture();
+            if objc2_metal::MTLResource::storageMode(&*tex.0) == MTLStorageMode::Private {
+                let host = host_opt.ok_or("no host for private texture upload")?;
+                let stride = bytes.checked_next_multiple_of(256).ok_or("texture level too large")?;
+                // Limit staging during large array uploads. Each command retains its own
+                // staging buffer until the GPU has finished reading it.
+                let batch_size = ((8 << 20) / stride.max(1)).max(1);
+                for first in (0..self.slices as usize).step_by(batch_size) {
+                    let count = batch_size.min(self.slices as usize - first);
+                    let len = stride.checked_mul(count - 1).and_then(|n| n.checked_add(bytes)).ok_or("texture level too large")?;
+                    let staging = host.device.newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+                        .ok_or("no staging buffer for private texture upload")?;
+                    for i in 0..count {
+                        // SAFETY: this new shared allocation is CPU-exclusive until commit.
+                        // Each slice has exactly 'bytes' available and a disjoint offset.
+                        let dst = unsafe { std::slice::from_raw_parts_mut(staging.contents().as_ptr().cast::<u8>().add(i * stride), bytes) };
+                        layout.detile(&tiled, level, (first + i) as u32, dst, row, image).map_err(|_| "detiling failed")?;
+                    }
+                    let cmd = host.queue.commandBuffer().ok_or("no command buffer for private texture upload")?;
+                    let blit = cmd.blitCommandEncoder().ok_or("no blit encoder for private texture upload")?;
+                    for i in 0..count {
+                        // SAFETY: each offset addresses the complete slice filled above.
                         unsafe {
                             blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                                &staging,
-                                0,
-                                row,
-                                image,
+                                &staging, i * stride, row, image,
                                 MTLSize { width: w as usize, height: h as usize, depth: d as usize },
-                                &tex.0,
-                                slice as usize,
-                                (level - self.skip) as usize,
-                                MTLOrigin { x: 0, y: 0, z: 0 },
+                                &tex.0, first + i, (level - self.skip) as usize, MTLOrigin { x: 0, y: 0, z: 0 },
                             );
                         }
-                        blit.endEncoding();
-                        cmd.commit();
                     }
-                } else {
-                    let region = MTLRegion {
-                        origin: MTLOrigin { x: 0, y: 0, z: 0 },
-                        size: MTLSize { width: w as usize, height: h as usize, depth: d as usize },
-                    };
-                    // SAFETY: `linear` holds `depth` images of `image` bytes in
-                    // rows of `row`, which is what the region of this level is
-                    // in the texture's format.
-                    unsafe {
-                        tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-                            region,
-                            (level - self.skip) as usize,
-                            slice as usize,
-                            NonNull::new_unchecked(linear.as_mut_ptr().cast()),
-                            row,
-                            image,
-                        );
-                    }
+                    blit.endEncoding();
+                    cmd.commit();
+                    uploaded.subresources += count as u32;
+                    let copied = (bytes * count) as u64;
+                    uploaded.bytes += copied;
+                    SHARED_STAGING_BYTES.fetch_add(copied, Relaxed);
+                    SHARED_STAGING_BATCHES.fetch_add(1, Relaxed);
+                }
+                continue;
+            }
+            for slice in 0..self.slices {
+                linear.resize(bytes, 0);
+                layout.detile(&tiled, level, slice, &mut linear, row, image).map_err(|_| "detiling failed")?;
+                let region = MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize { width: w as usize, height: h as usize, depth: d as usize },
+                };
+                // SAFETY: `linear` holds `depth` images of `image` bytes in
+                // rows of `row`, which is what the region of this level is
+                // in the texture's format.
+                unsafe {
+                    tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                        region,
+                        (level - self.skip) as usize,
+                        slice as usize,
+                        NonNull::new_unchecked(linear.as_mut_ptr().cast()),
+                        row,
+                        image,
+                    );
                 }
                 uploaded.subresources += 1;
                 uploaded.bytes += linear.len() as u64;
@@ -4808,7 +4824,7 @@ mod tests {
     }
 
     /// Large (`> 128 KiB`) `written_piecewise()` textures (e.g. Bink2 video
-    /// planes) must be checked and re-uploaded synchronously by `for_draw()`
+    /// planes) must be checked and re-uploaded synchronously by `prepare_for_sampling()`
     /// even when `XH_GPU_FINGERPRINT_GPU=1` and `look_at_held()` never runs
     /// (front-end / intro video where `heap_syncs == 0`).
     #[test]
@@ -4832,25 +4848,28 @@ mod tests {
 
         let base_frame = super::super::stats::C.frames.fetch_add(10, Relaxed) + 10;
         super::super::stats::C.frames.store(base_frame, Relaxed);
-        texture.for_draw();
+        texture.prepare_for_sampling();
+        assert_eq!(texture.drawn_frame(), 0, "filling the descriptor is not a draw");
+        texture.touch_use(base_frame as u32);
+        assert_eq!(texture.drawn_frame(), base_frame as u32);
         assert_eq!(read_texels(host, texture.texture(), 0, 0, (100, 100), (1, 1), 1).unwrap(), [0x11]);
 
-        // CPU writes next video frame; `for_draw()` on the next frame must upload it immediately.
+        // CPU writes next video frame; `prepare_for_sampling()` on the next frame must upload it immediately.
         memory.fill(0x42);
         super::super::stats::C.frames.store(base_frame + 1, Relaxed);
-        texture.for_draw();
+        texture.prepare_for_sampling();
         assert_eq!(read_texels(host, texture.texture(), 0, 0, (100, 100), (1, 1), 1).unwrap(), [0x42]);
 
         // Unchanged memory on the following frame must not re-upload.
         let uploads_before = UPLOADS.load(Relaxed);
         super::super::stats::C.frames.store(base_frame + 2, Relaxed);
-        texture.for_draw();
+        texture.prepare_for_sampling();
         assert_eq!(UPLOADS.load(Relaxed), uploads_before, "unchanged video plane must not re-upload");
 
         // Another video frame write must be detected and uploaded immediately.
         memory.fill(0x99);
         super::super::stats::C.frames.store(base_frame + 3, Relaxed);
-        texture.for_draw();
+        texture.prepare_for_sampling();
         assert_eq!(read_texels(host, texture.texture(), 0, 0, (100, 100), (1, 1), 1).unwrap(), [0x99]);
 
         released(resource as usize);

@@ -2,6 +2,32 @@
 
 All notable changes ported from `larp-amd-main` and `larpcity/larp` into Capri (`xhost` / `victory-gpu` + `Capri.app` SwiftUI Launcher) for Apple Silicon (M4 16 GB).
 
+## Unreleased
+
+### Fixed
+
+- Fresh FEXCore builds use the bundled fmt and xxHash archives expected by Cargo and no longer require an M4-specific compiler target.
+
+- The in-game phone's depth remap can now run when its bound input resolves to a separate scene texture. The renderer preserves depth for missing or placeholder inputs and logs changes in that decision.
+
+### Changed
+
+- Coalesce repeated texture notifications as they arrive. Sliced heap walks share an immutable set per frame, and the log reports both received and unique notifications.
+
+- Added an opt-in 15 FPS target with real-frame timing, adaptive background texture work and a 720p launcher preset.
+
+- Texture streaming now distinguishes descriptor maintenance from actual draws, limits per-frame detail changes, and credits available space before reducing texture detail. MetalFX retains long motion vectors during fast pans.
+
+- MetalFX temporal upscaling uses compatible reactive masks and discards stale history on abrupt camera changes. Presentation sharpening limits color overshoot at edges.
+
+- Texture fingerprint batches share one Metal allocation for input and readback. Scene upscaling and sharpening keep samples inside the active image to prevent padding from bleeding into its edges.
+
+- Show when the startup shader queue has drained, report refused descriptions separately, and finish after a quiet period even when a title submits fewer than 95,000 descriptions.
+
+- Shader preparation detects older selected runtimes and uses the bundled progress-reporting runtime when available.
+
+- Headless shader warm-up processes pipeline descriptions at creation and reports completed and refused preparations. Active compilation can continue beyond seven minutes.
+
 ## [2026-12-08] — MVFG Artifact Fixes & Gun-Aim / Mission Shader Glitch Fixes
 
 ### Fixed

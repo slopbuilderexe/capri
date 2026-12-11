@@ -125,7 +125,7 @@ pub(crate) fn copy(host: &Host, commands: &ProtocolObject<dyn MTLCommandBuffer>,
         tracing::warn!(frame, color = ?size(color), output = ?size(output), render = ?up.render, upscale = ?up.upscale, jitter = ?up.jitter, plain_copy = drawable, "XH_GPU_UPSCALER=native: no upscaler; the title's colour is copied into its upscale output as it is (plain_copy=false: the output cannot be drawn into, so a MetalFX spatial scaler at equal sizes stands in)");
     });
     if !drawable {
-        return upscale(host, commands, up, color, None, None, output, frame);
+        return upscale(host, commands, up, color, None, None, None, output, frame);
     }
     let format = output.0.pixelFormat();
     let mut held = COPIER.lock().unwrap_or_else(|e| e.into_inner());
@@ -188,6 +188,7 @@ struct Key {
     output: (MTLPixelFormat, usize, usize),
     content: (usize, usize),
     auto_exposure: bool,
+    reactive_mask: bool,
 }
 
 /// Lightweight HDR color & motion-vector sanitizer run right before `MTLFXTemporalScaler`.
@@ -264,8 +265,9 @@ kernel void metalfx_sanitize_mv(
     if (id.x >= P.size.x || id.y >= P.size.y) return;
     float2 m = src.read(id).xy;
     float2 scaled = m * P.mv_scale;
-    const float sentinel_lim = 0.75 * float(max(P.size.x, P.size.y));
-    if (!all(isfinite(scaled)) || length(scaled) > sentinel_lim) {
+    // A fast pan can move a visible point from one side of the image to
+    // the other, including diagonally. Keep those displacements for reprojection.
+    if (!all(isfinite(scaled)) || any(abs(scaled) > float2(P.size))) {
         dst.write(float4(0.0), id);
     } else {
         dst.write(float4(m, 0.0, 0.0), id);
@@ -292,9 +294,13 @@ fn sanitize_pipelines(host: &Host) -> Option<&'static SanitizePipelines> {
     static PIPES: OnceLock<Option<SanitizePipelines>> = OnceLock::new();
     PIPES
         .get_or_init(|| {
+            let options = objc2_metal::MTLCompileOptions::new();
+            // The sanitizer relies on IEEE NaN and infinity checks.
+            #[allow(deprecated)]
+            options.setFastMathEnabled(false);
             let lib = host
                 .device
-                .newLibraryWithSource_options_error(&NSString::from_str(SANITIZE_SHADER), None)
+                .newLibraryWithSource_options_error(&NSString::from_str(SANITIZE_SHADER), Some(&options))
                 .ok()?;
             let make = |name: &str| {
                 let f = lib.newFunctionWithName(&NSString::from_str(name))?;
@@ -337,7 +343,6 @@ fn ensure_scratch(
 }
 
 fn encode_sanitize(
-    host: &Host,
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
     pipe: &ProtocolObject<dyn MTLComputePipelineState>,
     src: &Texture,
@@ -346,8 +351,8 @@ fn encode_sanitize(
     h: usize,
     mv_scale: [f32; 2],
     label: &str,
-) {
-    let Some(enc) = commands.computeCommandEncoder() else { return };
+) -> bool {
+    let Some(enc) = commands.computeCommandEncoder() else { return false };
     enc.setLabel(Some(&NSString::from_str(label)));
     enc.setComputePipelineState(pipe);
     let params = SanitizeParams { size: [w as u32, h as u32], mv_scale };
@@ -366,12 +371,14 @@ fn encode_sanitize(
         MTLSize { width: 8, height: 8, depth: 1 },
     );
     enc.endEncoding();
-    let _ = host;
+    true
 }
 
 struct Scaler {
     key: Key,
     temporal: bool,
+    uses_mask: bool,
+    previous: Option<Upscale>,
     object: Retained<AnyObject>,
     clean_color: Option<Texture>,
     clean_motion: Option<Texture>,
@@ -384,19 +391,27 @@ static SCALER: Mutex<Option<Scaler>> = Mutex::new(None);
 /// MetalFX from `color` (and `depth`, `motion` for the temporal scaler)
 /// into `output`, in `commands` (no encoder open). False if nothing was encoded.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn upscale(host: &Host, commands: &ProtocolObject<dyn MTLCommandBuffer>, up: &Upscale, color: &Texture, depth: Option<&Texture>, motion: Option<&Texture>, output: &Texture, frame: u32) -> bool {
+pub(crate) fn upscale(host: &Host, commands: &ProtocolObject<dyn MTLCommandBuffer>, up: &Upscale, color: &Texture, depth: Option<&Texture>, motion: Option<&Texture>, reactive: Option<&Texture>, output: &Texture, frame: u32) -> bool {
     let t = |h: &Texture| (h.0.pixelFormat(), h.0.width(), h.0.height());
     let (cw, ch) = (color.0.width(), color.0.height());
     let content = (if up.render[0] == 0 { cw } else { (up.render[0] as usize).min(cw) }, if up.render[1] == 0 { ch } else { (up.render[1] as usize).min(ch) });
-    let key = Key { color: t(color), depth: depth.map(|d| d.0.pixelFormat()), motion: motion.map(|m| m.0.pixelFormat()), output: t(output), content, auto_exposure: up.exposure == 0 && up.context_flags & (1 << 5) != 0 };
+    // An R8Unorm mask has exactly the [0, 1] range MetalFX expects. Reject dummy
+    // resources and masks on a different pixel grid before creating the scaler.
+    let reactive = reactive.filter(|mask| {
+        objc2::available!(macos = 14.4)
+            && depth.is_some() && motion.is_some()
+            && mask.0.textureType() == objc2_metal::MTLTextureType::Type2D
+            && t(mask) == (MTLPixelFormat::R8Unorm, cw, ch)
+    });
+    let key = Key { reactive_mask: reactive.is_some(), color: t(color), depth: depth.map(|d| d.0.pixelFormat()), motion: motion.map(|m| m.0.pixelFormat()), output: t(output), content, auto_exposure: up.exposure == 0 && up.context_flags & (1 << 5) != 0 };
     let mut scaler = SCALER.lock().unwrap_or_else(|e| e.into_inner());
     if scaler.as_ref().is_none_or(|s| s.key != key) {
         let temporal = (depth.is_some() && motion.is_some()).then(|| make_temporal(host, &key)).flatten();
         let made = match temporal {
-            Some(object) => Some(Scaler { key, temporal: true, object, clean_color: None, clean_motion: None }),
-            None => make_spatial(host, &key).map(|object| Scaler { key, temporal: false, object, clean_color: None, clean_motion: None }),
+            Some((object, uses_mask)) => Some(Scaler { key, temporal: true, uses_mask, previous: None, object, clean_color: None, clean_motion: None }),
+            None => make_spatial(host, &key).map(|object| Scaler { key, temporal: false, uses_mask: false, previous: None, object, clean_color: None, clean_motion: None }),
         };
-        tracing::warn!(frame, ?key, temporal = made.as_ref().map(|s| s.temporal), depth = ?depth.map(t), motion = ?motion.map(t), jitter = ?up.jitter, motion_scale = ?up.motion_scale, render = ?up.render, upscale = ?up.upscale, pre_exposure = up.pre_exposure, context_flags = format_args!("{:#x}", up.context_flags), "XH_GPU_UPSCALER=metalfx: a MetalFX scaler for the title's upscale (temporal: Some(true); spatial fallback: Some(false); none: None)");
+        tracing::warn!(frame, ?key, temporal = made.as_ref().map(|s| s.temporal), reactive_mask = made.as_ref().is_some_and(|s| s.uses_mask), depth = ?depth.map(t), motion = ?motion.map(t), jitter = ?up.jitter, motion_scale = ?up.motion_scale, render = ?up.render, upscale = ?up.upscale, pre_exposure = up.pre_exposure, context_flags = format_args!("{:#x}", up.context_flags), "XH_GPU_UPSCALER=metalfx: a MetalFX scaler for the title's upscale (temporal: Some(true); spatial fallback: Some(false); none: None)");
         *scaler = made;
     }
     let Some(s) = scaler.as_mut() else { return false };
@@ -405,79 +420,57 @@ pub(crate) fn upscale(host: &Host, commands: &ProtocolObject<dyn MTLCommandBuffe
     // Sanitize HDR color (NaN/Inf/FP16-overflow fireflies) and motion vectors (engine +/-10000
     // letterbox sentinels) before feeding `MTLFXTemporalScaler`.
     let pipes = sanitize_pipelines(host);
-    let fed_color = if let (Some(pipes), Some(dst)) = (
-        pipes,
-        ensure_scratch(&mut s.clean_color, host, color.0.pixelFormat(), cw, ch, "xh_metalfx_clean_color"),
-    ) {
+    let fed_color = pipes.and_then(|pipes| {
+        let dst = ensure_scratch(&mut s.clean_color, host, color.0.pixelFormat(), cw, ch, "xh_metalfx_clean_color")?;
         encode_sanitize(
-            host,
-            commands,
-            &pipes.color,
-            color,
-            &dst,
-            cw,
-            ch,
-            [1.0, 1.0],
+            commands, &pipes.color, color, &dst, content.0, content.1, [1.0, 1.0],
             "XH_GPU_UPSCALER: sanitize HDR color",
-        );
-        dst
-    } else {
-        color.clone()
-    };
-    let fed_motion = if s.temporal
-        && let Some(m) = motion
-    {
+        ).then_some(dst)
+    });
+    let fed_motion = motion.filter(|_| s.temporal).and_then(|m| {
+        let pipes = pipes?;
         let (mw, mh) = (m.0.width(), m.0.height());
-        if let (Some(pipes), Some(dst)) = (
-            pipes,
-            ensure_scratch(&mut s.clean_motion, host, m.0.pixelFormat(), mw, mh, "xh_metalfx_clean_motion"),
-        ) {
-            encode_sanitize(
-                host,
-                commands,
-                &pipes.mv,
-                m,
-                &dst,
-                mw,
-                mh,
-                motion_scale,
-                "XH_GPU_UPSCALER: sanitize motion vectors",
-            );
-            Some(dst)
-        } else {
-            Some(m.clone())
-        }
-    } else {
-        motion.cloned()
-    };
+        let dst = ensure_scratch(&mut s.clean_motion, host, m.0.pixelFormat(), mw, mh, "xh_metalfx_clean_motion")?;
+        encode_sanitize(
+            commands, &pipes.mv, m, &dst, mw, mh, motion_scale,
+            "XH_GPU_UPSCALER: sanitize motion vectors",
+        ).then_some(dst)
+    });
 
     let object = &*s.object;
     // SAFETY: a scaler made for these formats and sizes; live textures; no encoder open.
     unsafe {
-        let _: () = msg_send![object, setColorTexture: &*fed_color.0];
+        let _: () = msg_send![object, setColorTexture: &*fed_color.as_ref().unwrap_or(color).0];
         let _: () = msg_send![object, setOutputTexture: &*output.0];
         let _: () = msg_send![object, setInputContentWidth: content.0];
         let _: () = msg_send![object, setInputContentHeight: content.1];
         if s.temporal {
-            let (Some(depth), Some(motion)) = (depth, fed_motion.as_ref()) else { return false };
+            let (Some(depth), Some(motion)) = (depth, fed_motion.as_ref().or(motion)) else { return false };
             let _: () = msg_send![object, setDepthTexture: &*depth.0];
             let _: () = msg_send![object, setMotionTexture: &*motion.0];
             let _: () = msg_send![object, setJitterOffsetX: jitter[0]];
             let _: () = msg_send![object, setJitterOffsetY: jitter[1]];
             let _: () = msg_send![object, setMotionVectorScaleX: motion_scale[0]];
             let _: () = msg_send![object, setMotionVectorScaleY: motion_scale[1]];
-            let _: () = msg_send![object, setReset: Bool::new(up.reset)];
-            let _: () = msg_send![object, setDepthReversed: Bool::new(up.context_flags & (1 << 3) != 0)];
-            if up.pre_exposure > 0.0 {
-                let _: () = msg_send![object, setPreExposure: up.pre_exposure];
+            if s.uses_mask {
+                let Some(mask) = reactive else { return false };
+                let _: () = msg_send![object, setReactiveMaskTexture: &*mask.0];
             }
+            let reset = s.previous.as_ref().is_none_or(|prev| {
+                super::framegen::is_discontinuity(prev, up, up.frame_time_ms / 1000.0)
+            });
+            let _: () = msg_send![object, setReset: Bool::new(reset)];
+            s.previous = Some(*up);
+            let _: () = msg_send![object, setDepthReversed: Bool::new(up.context_flags & (1 << 3) != 0)];
+            let exposure = if up.pre_exposure.is_finite() && up.pre_exposure > 0.0 { up.pre_exposure } else { 1.0 };
+            let _: () = msg_send![object, setPreExposure: exposure];
         }
         let _: () = msg_send![object, encodeToCommandBuffer: commands];
     }
     true
 }
 
-fn make_temporal(host: &Host, key: &Key) -> Option<Retained<AnyObject>> {
+fn make_temporal(host: &Host, key: &Key) -> Option<(Retained<AnyObject>, bool)> {
     // SAFETY: MetalFX's documented class and selectors; a live device.
     unsafe {
         let device: &ProtocolObject<dyn objc2_metal::MTLDevice> = &host.device;
@@ -501,7 +494,18 @@ fn make_temporal(host: &Host, key: &Key) -> Option<Retained<AnyObject>> {
             let _: () = msg_send![&*d, setInputContentMinScale: key.output.1 as f32 / key.color.1 as f32];
             let _: () = msg_send![&*d, setInputContentMaxScale: 3.0f32];
         }
-        msg_send![&*d, newTemporalScalerWithDevice: device]
+        if key.reactive_mask {
+            let _: () = msg_send![&*d, setReactiveMaskTextureEnabled: Bool::YES];
+            let _: () = msg_send![&*d, setReactiveMaskTextureFormat: MTLPixelFormat::R8Unorm];
+            let masked: Option<Retained<AnyObject>> = msg_send![&*d, newTemporalScalerWithDevice: device];
+            if let Some(scaler) = masked {
+                return Some((scaler, true));
+            }
+            // Keep temporal reconstruction if this device rejects the optional input.
+            let _: () = msg_send![&*d, setReactiveMaskTextureEnabled: Bool::NO];
+        }
+        let scaler: Option<Retained<AnyObject>> = msg_send![&*d, newTemporalScalerWithDevice: device];
+        scaler.map(|s| (s, false))
     }
 }
 
@@ -539,10 +543,10 @@ mod tests {
         super::super::Shared(host.device.newTextureWithDescriptor(&d).unwrap())
     }
 
-    fn run(host: &Host, up: &Upscale, depth: Option<&Texture>, motion: Option<&Texture>) -> bool {
+    fn run(host: &Host, up: &Upscale, depth: Option<&Texture>, motion: Option<&Texture>, reactive: Option<&Texture>) -> bool {
         let (color, output) = (texture(host, MTLPixelFormat::RGBA16Float, 64, 36), texture(host, MTLPixelFormat::RGBA16Float, 128, 72));
         let commands = host.queue.commandBuffer().unwrap();
-        let made = upscale(host, &commands, up, &color, depth, motion, &output, 0);
+        let made = upscale(host, &commands, up, &color, depth, motion, reactive, &output, 0);
         commands.commit();
         commands.waitUntilCompleted();
         assert_eq!(commands.status(), objc2_metal::MTLCommandBufferStatus::Completed);
@@ -555,9 +559,17 @@ mod tests {
         let up = Upscale { jitter: [0.25, -0.25], motion_scale: [64.0, 36.0], render: [64, 36], upscale: [128, 72], pre_exposure: 1.0, reset: true, context_flags: 1 << 3, ..Default::default() };
         let depth = texture(host, MTLPixelFormat::Depth32Float, 64, 36);
         let motion = texture(host, MTLPixelFormat::RG16Float, 64, 36);
-        assert!(run(host, &up, Some(&depth), Some(&motion)), "no temporal scaler");
+        assert!(run(host, &up, Some(&depth), Some(&motion), None), "no temporal scaler");
         assert!(SCALER.lock().unwrap().as_ref().is_some_and(|s| s.temporal), "the temporal one, given depth and motion");
-        assert!(run(host, &up, None, None), "no spatial scaler");
+        if objc2::available!(macos = 14.4) {
+            let mask = texture(host, MTLPixelFormat::R8Unorm, 64, 36);
+            assert!(run(host, &up, Some(&depth), Some(&motion), Some(&mask)));
+            assert!(SCALER.lock().unwrap().as_ref().is_some_and(|s| s.key.reactive_mask && s.temporal));
+            let dummy = texture(host, MTLPixelFormat::R8Unorm, 1, 1);
+            assert!(run(host, &up, Some(&depth), Some(&motion), Some(&dummy)));
+            assert!(SCALER.lock().unwrap().as_ref().is_some_and(|s| !s.key.reactive_mask && !s.uses_mask && s.temporal));
+        }
+        assert!(run(host, &up, None, None, None), "no spatial scaler");
         assert!(SCALER.lock().unwrap().as_ref().is_some_and(|s| !s.temporal));
     }
 
@@ -681,6 +693,10 @@ mod tests {
                 }
             }
         }
+        // (0, 1) maps to (14, 14) within this 16x16 image. Its length exceeds
+        // the old 12-pixel cutoff, so a rapid pan used to look stationary here.
+        let pan = w * 2;
+        mdata[pan..pan + 2].copy_from_slice(&[14.0, 13.0]);
         unsafe {
             src_mv.0.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
                 region,
@@ -691,8 +707,8 @@ mod tests {
         }
 
         let cmd = host.queue.commandBuffer().unwrap();
-        encode_sanitize(host, &cmd, &pipes.color, &src_c, &dst_c, w, h, [1.0, 1.0], "test_color");
-        encode_sanitize(host, &cmd, &pipes.mv, &src_mv, &dst_mv, w, h, [1.0, 1.0], "test_mv");
+        assert!(encode_sanitize(&cmd, &pipes.color, &src_c, &dst_c, w, h, [1.0, 1.0], "test_color"));
+        assert!(encode_sanitize(&cmd, &pipes.mv, &src_mv, &dst_mv, w, h, [1.0, 1.0], "test_mv"));
         cmd.commit();
         cmd.waitUntilCompleted();
         assert_eq!(cmd.status(), objc2_metal::MTLCommandBufferStatus::Completed);
@@ -741,6 +757,7 @@ mod tests {
         }
         // Sentinel top/bottom rows zeroed; valid interior row preserved.
         assert_eq!((out_mv[0], out_mv[1]), (0.0, 0.0));
+        assert_eq!(&out_mv[pan..pan + 2], &[14.0, 13.0]);
         let o_mid = (8 * w + 8) * 2;
         assert_eq!((out_mv[o_mid], out_mv[o_mid + 1]), (2.0, -1.0));
         let _ = MTLResourceOptions::StorageModeShared;

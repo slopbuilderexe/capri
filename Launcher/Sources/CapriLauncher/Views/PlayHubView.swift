@@ -131,15 +131,15 @@ struct PlayHubView: View {
                             appState.resetAllToRecommended()
                         } label: {
                             PillBadge(
-                                text: "\(appState.modifiedEnvCount) Custom • Reset to M4 Air 16GB",
+                                text: "\(appState.modifiedEnvCount) Custom • Reset to Mac preset",
                                 color: CapriPalette.magenta,
                                 icon: "arrow.counterclockwise"
                             )
                         }
                         .buttonStyle(.plain)
-                        .help("Restore all settings to the M4 Air 16GB preset")
+                        .help("Restore the recommended settings for this Mac")
                     } else {
-                        PillBadge(text: "M4 Air 16GB", color: CapriPalette.emerald, icon: "laptopcomputer")
+                        PillBadge(text: "Custom", color: CapriPalette.emerald, icon: "laptopcomputer")
                     }
                 }
                 .padding(16)
@@ -266,7 +266,7 @@ struct PlayHubView: View {
                     title: "Render Scale",
                     icon: "aspectratio",
                     accent: CapriPalette.cyan,
-                    rec: upscalerIsNative ? "Upscaler off: native" : "M4 Air: 44%",
+                    rec: upscalerIsNative ? "Upscaler off: native" : recommended("XH_TITLE_RENDER_SCALE"),
                     modified: appState.isModified("XH_TITLE_RENDER_SCALE")
                 ) {
                     Picker("", selection: binding(for: "XH_TITLE_RENDER_SCALE")) {
@@ -286,7 +286,7 @@ struct PlayHubView: View {
                     title: "Textures",
                     icon: "square.grid.3x3.topleft.filled",
                     accent: CapriPalette.magenta,
-                    rec: "Rec: 256x",
+                    rec: recommended("XH_GPU_TEXTURE_MAX"),
                     modified: appState.isModified("XH_GPU_TEXTURE_MAX")
                 ) {
                     Picker("", selection: binding(for: "XH_GPU_TEXTURE_MAX")) {
@@ -327,7 +327,7 @@ struct PlayHubView: View {
                     title: "Ray Tracing",
                     icon: "rays",
                     accent: CapriPalette.amber,
-                    rec: "Rec: Metal",
+                    rec: recommended("XH_GPU_RT"),
                     modified: appState.isModified("XH_GPU_RT")
                 ) {
                     Toggle(isOn: Binding(
@@ -370,7 +370,7 @@ struct PlayHubView: View {
                     title: "Frame Gen",
                     icon: "hare.fill",
                     accent: CapriPalette.cyan,
-                    rec: "3x = 30+ FPS",
+                    rec: recommended("XH_GPU_FRAMEGEN"),
                     modified: appState.isModified("XH_GPU_FRAMEGEN")
                 ) {
                     Picker("", selection: Binding(
@@ -554,11 +554,11 @@ struct PlayHubView: View {
                     Button {
                         appState.applyPreset(preset)
                     } label: {
-                        Label(preset.name, systemImage: preset.icon)
+                        Label(preset.id == EnvCatalog.hardwarePreset.id ? "This Mac · " + preset.name : preset.name, systemImage: preset.icon)
                     }
                 }
             } label: {
-                Label(appState.activePresetName ?? "M4 Air 16GB Preset", systemImage: "laptopcomputer")
+                Label(appState.activePresetName ?? "Custom preset", systemImage: "laptopcomputer")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.white)
             }
@@ -630,10 +630,14 @@ struct PlayHubView: View {
     /// The size rendered inside, when it is not the screen resolution itself.
     private var renderScaleLabel: String {
         if DisplayInfo.isNative(appState.envValue(for: "XH_GPU_UPSCALER")) { return "Native " }
-        let scale = DisplayInfo.renderScale(appState.envValue(for: "XH_TITLE_RENDER_SCALE"))
-        guard scale < 0.995 else { return "" }
-        let inside = DisplayInfo.renderSize(output: DisplayInfo.outputSize(appState.envValue(for: "XH_TITLE_OUTPUT")), scale: scale)
+        let plan = DisplayInfo.renderPlan(appState.config.envValues)
+        guard plan.scale < 0.995 else { return "" }
+        let inside = DisplayInfo.renderSize(output: plan.output, scale: plan.scale)
         return "\(inside.width)x\(inside.height) → "
+    }
+
+    private func recommended(_ key: String) -> String {
+        "Rec: " + (EnvCatalog.byKey[key]?.recommendedLabel ?? "")
     }
 
     private var upscalerIsNative: Bool {
@@ -643,24 +647,32 @@ struct PlayHubView: View {
     /// The render scales offered, each with the size it gives at the chosen screen resolution;
     /// the stored value is among them whatever it is.
     private var renderScaleChoices: [(value: String, label: String)] {
-        let output = DisplayInfo.outputSize(appState.envValue(for: "XH_TITLE_OUTPUT"))
+        let plan = DisplayInfo.renderPlan(appState.config.envValues)
+        let output = plan.output
         if upscalerIsNative {
             return [(appState.envValue(for: "XH_TITLE_RENDER_SCALE"), "\(output.width)x\(output.height) (100%)")]
         }
         var values = ["1.0", "0.85", "0.75", "", "0.5001", "0.4448", "0.4001", "0.3334"]
         let current = appState.envValue(for: "XH_TITLE_RENDER_SCALE")
         if !values.contains(current) { values.append(current) }
+        let limit = String(plan.maxScale)
+        if !values.contains(where: { DisplayInfo.renderScale($0) == plan.maxScale }) { values.append(limit) }
         return values
             .map { (value: $0, scale: DisplayInfo.renderScale($0)) }
+            .filter { $0.scale <= plan.maxScale || $0.value == current }
             .sorted { $0.scale > $1.scale }
             .map { entry in
-                let inside = DisplayInfo.renderSize(output: output, scale: entry.scale)
+                let effective = min(entry.scale, plan.maxScale)
+                let inside = DisplayInfo.renderSize(output: output, scale: effective)
+                if entry.scale > effective {
+                    return (entry.value, "\(inside.width)x\(inside.height) (\(Int((effective * 100).rounded()))% limit)")
+                }
                 return (entry.value, "\(inside.width)x\(inside.height) (\(Int((entry.scale * 100).rounded()))%)")
             }
     }
 
     private var outputLabel: String {
-        let out = DisplayInfo.outputSize(appState.envValue(for: "XH_TITLE_OUTPUT"))
+        let out = DisplayInfo.renderPlan(appState.config.envValues).output
         let full = appState.envValue(for: "XH_WINDOW_MODE") == "fullscreen"
         return "\(out.width)x\(out.height)" + (full ? " Full Screen" : "")
     }

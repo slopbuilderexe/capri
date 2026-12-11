@@ -6,6 +6,22 @@ exact revision and known limitations.
 
 ## [Unreleased]
 
+### Fixed
+
+- Fresh FEXCore builds use the bundled fmt and xxHash archives expected by Cargo and no longer require an M4-specific compiler target.
+
+- The in-game phone's depth remap can now run when its bound input resolves to a separate scene texture. The renderer preserves depth for missing or placeholder inputs and logs changes in that decision.
+
+### Changed
+
+- Coalesce repeated texture notifications as they arrive. Sliced heap walks share an immutable set per frame, and the log reports both received and unique notifications.
+
+- Added an opt-in 15 FPS target with real-frame timing, adaptive background texture work and a 720p launcher preset.
+
+- Texture streaming now distinguishes descriptor maintenance from actual draws, limits per-frame detail changes, and credits available space before reducing texture detail. MetalFX retains long motion vectors during fast pans.
+
+- MetalFX temporal upscaling uses compatible reactive masks and discards stale history on abrupt camera changes. Presentation sharpening limits color overshoot at edges.
+
 ### Added
 - Keyboard and mouse play on macOS. The game window's view takes key presses, so macOS no longer beeps at each one. Mouse look (`XH_MOUSE_LOOK`, on by default): while the window is in front, the pointer is hidden and held still, and its motion drives the right stick (`XH_MOUSE_SENS`, `XH_MOUSE_FULL`, `XH_MOUSE_FLOOR`, `XH_MOUSE_WINDOW_MS`, `XH_MOUSE_INVERT_Y`). Cmd-Tab gives the pointer back. The keyboard's stand-in pad can be rebound with `XH_KEY_MAP=<control>=<key>|<key>;...`, where mouse buttons are keys `Mouse1` to `Mouse3` (by default the right trigger, the left trigger and the right stick's click). Unit tests cover the stick mapping and the key map. Played locally by the user; the capture fix and the key map were not tried in the game before this commit.
 - Display switches of the `xhost` runtime, all off by default. `XH_TITLE_OUTPUT=<w>x<h>` sets the size of the title's picture (any even size from 640x360 to 7680x4320, of any shape; the title's back-buffer pool is enlarged for sizes above 1920x1080), and `XH_TITLE_OUTPUT=screen` takes the shape of the Mac's full-screen area at 1080 lines, so that full screen is filled without bars. `XH_WINDOW_MODE=fullscreen` opens the window in macOS full screen, `XH_WINDOW_SIZE=<w>x<h>` sets the window's size, the window can be resized and Ctrl-Cmd-F switches full screen. `XH_GPU_UPSCALER=native` leaves the upscaler out: the title renders at its output's size without jitter and its picture is copied across unchanged. Unit tests cover the patch bytes, the drawable's size and the copy; behavior in the title is checked by local runs only.

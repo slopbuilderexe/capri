@@ -119,10 +119,14 @@ enum DisplayInfo {
 
     /// The picture size a stored `XH_TITLE_OUTPUT` value stands for.
     static func outputSize(_ value: String) -> (width: Int, height: Int) {
+        let value = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if value == screenValue { return screenOutput() ?? defaultOutput }
-        let parts = value.lowercased().split(separator: "x").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-        guard parts.count == 2, parts[0] >= 640, parts[1] >= 360 else { return defaultOutput }
-        return (parts[0], parts[1])
+        let parts = value.split(separator: "x", omittingEmptySubsequences: false)
+        guard parts.count == 2, let w = Int(parts[0].trimmingCharacters(in: .whitespaces)),
+              let h = Int(parts[1].trimmingCharacters(in: .whitespaces)),
+              (640...7680).contains(w), (360...4320).contains(h),
+              w.isMultiple(of: 2), h.isMultiple(of: 2) else { return defaultOutput }
+        return (w, h)
     }
 
     /// The scale a stored `XH_TITLE_RENDER_SCALE` value stands for (empty: the game's own 2/3).
@@ -131,9 +135,40 @@ enum DisplayInfo {
         return v
     }
 
+    /// Largest Series S internal size exercised successfully by play_presets.sh.
+    /// Keep the output resolution when the upscaler can bridge the difference.
+    struct RenderPlan {
+        let output: (width: Int, height: Int)
+        let maxScale: Double
+        let scale: Double
+    }
+
+    static func renderPlan(output requested: (width: Int, height: Int), console: String,
+                           native: Bool, requestedScale: Double) -> RenderPlan {
+        let mode = console.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let seriesX = mode == "0x64" || mode == "64"
+        let scale = native ? 1 : requestedScale
+        if seriesX { return RenderPlan(output: requested, maxScale: 1, scale: scale) }
+        let minScale = native ? 1.0 : 0.25
+        let fit = min(1, 1344 / (Double(requested.width) * minScale),
+                      756 / (Double(requested.height) * minScale))
+        let output = (width: max(640, Int(Double(requested.width) * fit) / 2 * 2),
+                      height: max(360, Int(Double(requested.height) * fit) / 2 * 2))
+        let limit = min(1, 1344 / Double(output.width), 756 / Double(output.height))
+        let maxScale = floor(limit * 100 + 1e-9) / 100
+        return RenderPlan(output: output, maxScale: maxScale, scale: min(scale, maxScale))
+    }
+
+    static func renderPlan(_ values: [String: String]) -> RenderPlan {
+        renderPlan(output: outputSize(values["XH_TITLE_OUTPUT"] ?? ""),
+                   console: values["XH_CONSOLE_MODE"] ?? "0x60",
+                   native: isNative(values["XH_GPU_UPSCALER"] ?? ""),
+                   requestedScale: renderScale(values["XH_TITLE_RENDER_SCALE"] ?? ""))
+    }
+
     /// The size the game renders at inside, for an output and a scale.
     static func renderSize(output: (width: Int, height: Int), scale: Double) -> (width: Int, height: Int) {
-        (Int(Double(output.width) * scale), Int(Double(output.height) * scale))
+        (Int(Float(output.width) * Float(scale)), Int(Float(output.height) * Float(scale)))
     }
 
     /// Whether the stored upscaler value means no upscaler: the game renders at its output's size.

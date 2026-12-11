@@ -162,6 +162,7 @@ pub(crate) fn parse(d: &[u8], context_flags: u32) -> Option<(u64, Upscale)> {
             depth: resource(1),
             motion: resource(2),
             exposure: resource(3),
+            reactive: resource(4),
             output: resource(6),
             jitter: [f32_at(360), f32_at(364)],
             motion_scale: [f32_at(368), f32_at(372)],
@@ -279,7 +280,7 @@ mod tests {
         put32(&mut d, 428, 2);
         let (list, u) = parse(&d, 8).unwrap();
         assert_eq!(list, 0x1111);
-        assert_eq!((u.color, u.depth, u.motion, u.exposure, u.output), (0xc0, 0xd0, 0xe0, 0xe8, 0xa0));
+        assert_eq!((u.color, u.depth, u.motion, u.exposure, u.reactive, u.output), (0xc0, 0xd0, 0xe0, 0xe8, 0xf0, 0xa0));
         assert_eq!((u.jitter, u.motion_scale, u.render, u.upscale), ([0.25, -0.125], [1280.0, 720.0], [1280, 720], [1920, 1080]));
         assert_eq!((u.frame_time_ms, u.pre_exposure, u.reset, u.flags, u.context_flags), (16.67, 2.0, true, 2, 8));
         assert_eq!((u.camera_near, u.camera_far, u.camera_fov, u.view_space_to_meters), (f32::MAX, 0.1, 1.0471976, 1.0));

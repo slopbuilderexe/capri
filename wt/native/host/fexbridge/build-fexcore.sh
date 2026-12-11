@@ -6,7 +6,7 @@
 # Usage: build-fexcore.sh <dir> [jobs]
 #   <dir>/src/FEX  a FEX checkout; cloned at the pinned commit if missing, the patches applied
 #                  if they are not yet (an already patched tree is left as it is)
-#   <dir>/build    the CMake build directory (configured if it has no build.ninja)
+#   <dir>/build    the incremental CMake/Ninja build directory
 # Needs: git, cmake, ninja, Apple clang. On this Mac run it through the lock:
 #   analysis/host/agents/locked.sh nice -n 5 zsh host/fexbridge/build-fexcore.sh <dir> 4
 set -euo pipefail
@@ -37,14 +37,14 @@ else
   done
 fi
 
-if [[ ! -f $BUILD/build.ninja ]]; then
-  cmake -S $SRC -B $BUILD -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_COMPILER=/usr/bin/cc -DCMAKE_CXX_COMPILER=/usr/bin/c++ -DCMAKE_ASM_COMPILER=/usr/bin/cc \
-    "-DCMAKE_CXX_FLAGS=-isystem $COMPAT/include -include $COMPAT/fex_macos_compat.h" \
-    -DBUILD_TESTING=OFF -DBUILD_THUNKS=OFF -DBUILD_FEXCONFIG=OFF -DBUILD_STEAM_SUPPORT=OFF \
-    -DENABLE_LTO=ON -DENABLE_ASSERTIONS=OFF -DENABLE_CCACHE=OFF -DTUNE_CPU=apple-m4 -DTUNE_ARCH=generic \
-    -DENABLE_FEX_ALLOCATOR=OFF -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF -DENABLE_OFFLINE_TELEMETRY=OFF
-fi
+# fexbridge links the archives under this build tree, including on Macs with Homebrew copies.
+cmake -S $SRC -B $BUILD -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=/usr/bin/cc -DCMAKE_CXX_COMPILER=/usr/bin/c++ -DCMAKE_ASM_COMPILER=/usr/bin/cc \
+  "-DCMAKE_CXX_FLAGS=-isystem $COMPAT/include -include $COMPAT/fex_macos_compat.h" \
+  -DCMAKE_DISABLE_FIND_PACKAGE_xxhash=ON -DCMAKE_DISABLE_FIND_PACKAGE_fmt=ON \
+  -DBUILD_TESTING=OFF -DBUILD_THUNKS=OFF -DBUILD_FEXCONFIG=OFF -DBUILD_STEAM_SUPPORT=OFF \
+  -DENABLE_LTO=ON -DENABLE_ASSERTIONS=OFF -DENABLE_CCACHE=OFF -DTUNE_CPU=none -DTUNE_ARCH=generic \
+  -DENABLE_FEX_ALLOCATOR=OFF -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF -DENABLE_OFFLINE_TELEMETRY=OFF
 ninja -C $BUILD -j$JOBS FEXCore FEXCore_Base JemallocDummy fmt xxhash cephes_128bit softfloat_3e
 echo "built: FEX_SPIKE_DIR=$DIR"

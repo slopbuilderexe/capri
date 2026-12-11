@@ -22,6 +22,8 @@ macro_rules! counters {
 
 counters!(
     frames,
+    target_world_frames,
+    target_frames_on_time,
     presented,
     interpolated,
     submissions,
@@ -615,12 +617,81 @@ pub fn hud_snapshot() -> HudSnapshot {
     }
 }
 
+// Sample once per real game present. Interpolated drawables never call frame().
+const TARGET_US: u64 = 1_000_000 / 15;
+static REDUCE_BACKGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn native_target_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("XH_GPU_NATIVE_TARGET").is_ok_and(|s| s.trim() == "15"))
+}
+
+pub(crate) fn reduce_background() -> bool {
+    REDUCE_BACKGROUND.load(Relaxed)
+}
+
+#[derive(Default)]
+struct FrameBudget {
+    reduced: bool,
+    streak: u8,
+}
+
+impl FrameBudget {
+    fn observe(&mut self, us: u64, world: bool) {
+        if !world {
+            *self = Self::default();
+            return;
+        }
+        // Back off after three late frames. Restore work only after eight frames
+        // with enough headroom to absorb the returning uploads.
+        let change = if self.reduced { us <= 60_000 } else { us > TARGET_US };
+        self.streak = if change { self.streak + 1 } else { 0 };
+        if self.streak >= if self.reduced { 8 } else { 3 } {
+            self.reduced = !self.reduced;
+            self.streak = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_budget_tests {
+    use super::*;
+
+    #[test]
+    fn slow_world_frames_reduce_work_and_recovery_needs_headroom() {
+        let mut b = FrameBudget::default();
+        for us in [90_000, 90_000, TARGET_US] { b.observe(us, true); }
+        assert!(!b.reduced);
+        for _ in 0..3 { b.observe(TARGET_US + 1, true); }
+        assert!(b.reduced);
+        for _ in 0..16 { b.observe(65_000, true); }
+        for _ in 0..7 { b.observe(59_000, true); }
+        assert!(b.reduced);
+        b.observe(59_000, true);
+        assert!(!b.reduced);
+        for _ in 0..3 { b.observe(100_000, true); }
+        b.observe(200_000, false);
+        assert!(!b.reduced);
+    }
+}
+
 fn frame_time() {
     let mut times = FRAME_TIMES.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     if let Some(before) = times.2.replace(now) {
         let us = now.duration_since(before).as_micros().min(u128::from(u64::MAX)) as u64;
         LAST_FRAME_US.store(us, Relaxed);
+        if native_target_enabled() {
+            static BUDGET: Mutex<FrameBudget> = Mutex::new(FrameBudget { reduced: false, streak: 0 });
+            let in_world = world();
+            let mut budget = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+            budget.observe(us, in_world);
+            REDUCE_BACKGROUND.store(budget.reduced, Relaxed);
+            if in_world {
+                add(&C.target_world_frames, 1);
+                if us <= TARGET_US { add(&C.target_frames_on_time, 1); }
+            }
+        }
         let tenths = (us / 100).min(u64::from(u32::MAX)) as u32;
         times.3 = times.3.max(tenths);
         let of = if world() { &mut times.1 } else { &mut times.0 };
@@ -729,6 +800,10 @@ pub(crate) fn frame() -> bool {
         LAST_USED.store(0, Relaxed);
         (lately, s.pipelines.len())
     });
+    if native_target_enabled() && d("target_world_frames") > 0 {
+        tracing::info!(on_time = d("target_frames_on_time"), world_frames = d("target_world_frames"),
+            reduced_background = reduce_background(), "Native 15 FPS target: world frames within 66.7 ms");
+    }
     tracing::info!(frame_times_ms = %frame_times(), "Metal frame times (present to present, ms)");
     tracing::info!(
         fps = format_args!("{:.1}", frames as f64 / seconds),
@@ -880,6 +955,8 @@ pub(crate) fn frame() -> bool {
             slots_waiting_for_a_texture = super::heaps::WAITING.load(Relaxed),
             placed_views_of_host_written_textures = textures::ALIASES.load(Relaxed),
             uploads_put_off_to_a_later_frame = textures::UPLOADS_PUT_OFF.load(Relaxed),
+            shared_staging_bytes = textures::SHARED_STAGING_BYTES.load(Relaxed),
+            shared_staging_batches = textures::SHARED_STAGING_BATCHES.load(Relaxed),
             title_memory_read_for_uploads_mb = textures::UPLOAD_READ.load(Relaxed) >> 20,
             title_memory_of_left_out_levels_not_read_mb = textures::UPLOAD_NOT_READ.load(Relaxed) >> 20,
             made_with_levels_left_out_for_the_budget = textures::DEGRADED.load(Relaxed),

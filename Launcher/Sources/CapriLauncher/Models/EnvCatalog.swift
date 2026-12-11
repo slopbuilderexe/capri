@@ -100,8 +100,18 @@ struct LauncherPreset: Identifiable {
 }
 
 enum EnvCatalog {
-    static let all: [EnvVarDefinition] = [
+    private static let base: [EnvVarDefinition] = [
         // MARK: - Display & Graphics
+        EnvVarDefinition(
+            key: "XH_GPU_NATIVE_TARGET",
+            title: "15 FPS frame budget",
+            oneLiner: "Reduces background texture work when rendered world frames take longer than 66.7 ms.",
+            category: .displayGraphics,
+            control: .toggle(onValue: "15", offValue: "0"),
+            recommendedValue: "0",
+            recommendedLabel: "Off",
+            isAdvanced: true
+        ),
         EnvVarDefinition(
             key: "XH_TITLE_OUTPUT",
             title: "Screen Resolution",
@@ -129,7 +139,7 @@ enum EnvCatalog {
         EnvVarDefinition(
             key: "XH_TITLE_RENDER_SCALE",
             title: "Render Scale",
-            oneLiner: "The size rendered inside, as a share of the screen resolution; the upscaler brings it up to it.",
+            oneLiner: "Internal resolution as a percentage of output. Series S uses up to 1344×756 internally.",
             category: .displayGraphics,
             control: .renderScale,
             recommendedValue: "0.4448",
@@ -178,14 +188,14 @@ enum EnvCatalog {
             control: .picker([
                 EnvOption(value: "off", label: "Off"),
                 EnvOption(value: "mvfg2x", label: "LARP MVFG 2x"),
-                EnvOption(value: "mvfg3x", label: "LARP MVFG 3x (Recommended)"),
+                EnvOption(value: "mvfg3x", label: "LARP MVFG 3x"),
                 EnvOption(value: "mvfg4x", label: "LARP MVFG 4x"),
                 EnvOption(value: "mvfg5x", label: "LARP MVFG 5x"),
                 EnvOption(value: "mvfg6x", label: "LARP MVFG 6x"),
                 EnvOption(value: "metalfx", label: "MetalFX 2x (Apple)")
             ]),
-            recommendedValue: "mvfg3x",
-            recommendedLabel: "MVFG 3x",
+            recommendedValue: "off",
+            recommendedLabel: "Off",
             isAdvanced: false
         ),
         EnvVarDefinition(
@@ -1103,27 +1113,48 @@ enum EnvCatalog {
         )
     ]
 
+    static let hardwarePreset = MacHardwareProfile.current.preset
+    static let all: [EnvVarDefinition] = base.map { def in
+        guard let value = hardwarePreset.overrides[def.key], value != def.recommendedValue else { return def }
+        return EnvVarDefinition(key: def.key, title: def.title, oneLiner: def.oneLiner,
+                                category: def.category, control: def.control, recommendedValue: value,
+                                isAdvanced: def.isAdvanced, omitWhenEmpty: def.omitWhenEmpty)
+    }
+
+    // Existing named presets were defined as deltas against the original catalog.
+    static func values(for preset: LauncherPreset) -> [String: String] {
+        Dictionary(uniqueKeysWithValues: base.map { ($0.key, preset.overrides[$0.key] ?? $0.recommendedValue) })
+    }
+
     static let byKey: [String: EnvVarDefinition] = Dictionary(uniqueKeysWithValues: all.map { ($0.key, $0) })
 
     static func recommendedValues() -> [String: String] {
         Dictionary(uniqueKeysWithValues: all.map { ($0.key, $0.recommendedValue) })
     }
 
-    static let presets: [LauncherPreset] = [
+    static let native15 = LauncherPreset(
+        id: "native_15", name: "Native 15 FPS Target",
+        subtitle: "640×360 scene · MetalFX to 720p · Metal RT · Adaptive texture streaming",
+        icon: "speedometer", renderMode: .lit,
+        overrides: hardwarePreset.overrides.merging([
+            "XH_GPU_NATIVE_TARGET": "15", "XH_TITLE_OUTPUT": "1280x720",
+            "XH_TITLE_RENDER_SCALE": "0.5001", "XH_GPU_FRAMEGEN": "off"
+        ]) { _, preset in preset }
+    )
+    static let presets: [LauncherPreset] = [hardwarePreset, native15,
         LauncherPreset(
             id: "m4_16gb_30fps_mission",
-            name: "30+ FPS Mission Mode (RCAS + LARP MVFG 3x)",
-            subtitle: "44% render scale + RCAS 0.45 + No-RT Fast Lighting + LARP MVFG 3x FG + Zero-Swap 16GB budget (30–45 FPS)",
+            name: "Mission Mode (Metal RT + RCAS)",
+            subtitle: "44% render scale · 512px textures · Metal ray tracing",
             icon: "gauge.with.needle.fill",
             renderMode: .lit,
             overrides: [
-                "XH_GPU_RT": "off",
+                "XH_GPU_RT": "metal",
                 "XH_TITLE_RENDER_SCALE": "0.4448",
                 "XH_GPU_TEXTURE_MAX": "512",
                 "XH_GPU_HEAP_TEXTURE_MB": "1600",
                 "XH_GPU_UPSCALER": "metalfx",
                 "XH_GPU_SHARPEN": "0.45",
-                "XH_GPU_FRAMEGEN": "mvfg3x",
                 "XH_TITLE_GI": "p3,p4,p6,v1,v2,v3",
                 "XH_MEM_PIN_MAX_MB": "5000",
                 "XH_GPU_CARD_BUDGET_MB": "7168",
@@ -1133,8 +1164,8 @@ enum EnvCatalog {
         ),
         LauncherPreset(
             id: "m4_16gb_crisp_fast",
-            name: "M4 16GB RT Fast (256x + RCAS + 2x FG)",
-            subtitle: "44% render scale + RCAS 0.45 + 256x textures + Max FPS RT + MetalFX 2x FG + Anti-Swap 16GB budget",
+            name: "M4 16GB RT Fast (256x + RCAS)",
+            subtitle: "44% render scale + RCAS 0.45 + 256x textures + Max FPS RT + Anti-Swap 16GB budget",
             icon: "bolt.circle.fill",
             renderMode: .lit,
             overrides: [
@@ -1144,7 +1175,6 @@ enum EnvCatalog {
                 "XH_GPU_HEAP_TEXTURE_MB": "1800",
                 "XH_GPU_UPSCALER": "metalfx",
                 "XH_GPU_SHARPEN": "0.45",
-                "XH_GPU_FRAMEGEN": "metalfx",
                 "XH_TITLE_GI": "p3,p4,p6,v1,v2,v3",
                 "XH_MEM_PIN_MAX_MB": "5500",
                 "XH_GPU_CARD_BUDGET_MB": "7680",
@@ -1183,18 +1213,7 @@ enum EnvCatalog {
                 "XH_MEM_PIN_MAX_MB": "8000"
             ]
         ),
-        LauncherPreset(
-            id: "m4_air_16gb_fg",
-            name: "Fast + 2x Frame Gen",
-            subtitle: "44% render scale + MetalFX frame interpolation • Splits the picture when driving",
-            icon: "hare.fill",
-            renderMode: .lit,
-            overrides: [
-                "XH_GPU_FRAMEGEN": "metalfx",
-                "XH_GPU_UPSCALER": "metalfx",
-                "XH_MEM_PIN_MAX_MB": "8000"
-            ]
-        ),
+
         LauncherPreset(
             id: "m4_air_16gb_768",
             name: "M4 Air 16GB (768x432 Max FPS)",
@@ -1216,17 +1235,6 @@ enum EnvCatalog {
                 "XH_GPU_PASS_TIMES": "1",
                 "XH_GPU_LABELS": "1",
                 "XH_DUMP_THREADS": "1"
-            ]
-        ),
-        LauncherPreset(
-            id: "wireframe",
-            name: "Fast Wireframe",
-            subtitle: "Skips shading/RT/post for rapid geometry debugging",
-            icon: "cube.transparent",
-            renderMode: .wire,
-            overrides: [
-                "XH_GPU_RT": "off",
-                "XH_GPU_UPSCALER": "off"
             ]
         )
     ]

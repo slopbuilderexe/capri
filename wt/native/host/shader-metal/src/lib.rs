@@ -745,9 +745,23 @@ impl Translator {
     ) -> Result<MetalShader, Error> {
         let link = link.filter(|_| stage == Stage::Mesh);
         let rect_continuation = rect_continuation.filter(|_| stage == Stage::Vertex);
-        let load_form = victory_shader::emit::load_form();
+        // The depth-offset water fragment produced visible coverage in a deck capture
+        // when the Metal driver compiled its AIR. Select by bytecode so unrelated
+        // water passes and other revisions retain their existing cache entries.
+        let driver_ir = self.options.backend == Backend::Air
+            && self.options.convert.compatibility_flags & COMPAT_DIRECT_BIND != 0
+            && stage == Stage::Pixel
+            && container.len() == 7328
+            && blake3::hash(container).as_bytes()[..8] == [0xea, 0x86, 0x89, 0xd4, 0x26, 0x3d, 0x08, 0x5e];
+        let load_form = if driver_ir { None } else { victory_shader::emit::load_form() };
         // (The key of this variant from the key of the plain conversion.)
         let derive = |key: blake3::Hash| -> blake3::Hash {
+            let key = if driver_ir {
+                let mut h = blake3::Hasher::new();
+                h.update(key.as_bytes());
+                h.update(b"water depth-offset reference IR v1");
+                h.finalize()
+            } else { key };
             let key = match rect_continuation {
                 Some(corner) => {
                     let mut h = blake3::Hasher::new();
@@ -841,14 +855,17 @@ impl Translator {
             if root_signature.is_some() {
                 return Err(Error::Translate(ShaderError::Unsupported { offset: 0, what: "a root signature given to the direct MSL chain, which lays out each shader's own" }));
             }
-            let refused = match self.direct(container, stage, mesh_vertex_cap, link, rect_continuation) {
-                Ok(cache::Entry::Converted(stored)) => {
-                    if let Some(dir) = &self.cache {
-                        let _ = cache::store(dir, &key, &cache::Entry::Converted(stored.clone()));
+            let result = victory_shader::emit::with_load_form(load_form, || self.direct(container, stage, mesh_vertex_cap, link, rect_continuation, driver_ir));
+            let refused = match result {
+                Ok(entry) => {
+                    if matches!(&entry, cache::Entry::Converted(_)) && let Some(dir) = &self.cache {
+                        let _ = cache::store(dir, &key, &entry);
                     }
-                    return assemble(*stored, false);
+                    match entry {
+                        cache::Entry::Converted(stored) => return assemble(*stored, false),
+                        cache::Entry::Failed(e) => Error::Convert(e),
+                    }
                 }
-                Ok(cache::Entry::Failed(e)) => Error::Convert(e),
                 Err(e) => e,
             };
             // Refused by the direct chain: through the converter instead where it is there
@@ -926,11 +943,15 @@ impl Translator {
         mesh_vertex_cap: u32,
         link: Option<&[(String, u32)]>,
         rect_continuation: Option<u32>,
+        driver_ir: bool,
     ) -> Result<cache::Entry, Error> {
         use victory_shader::emit::{MslConfig, translate_msl, with_mesh_link, with_mesh_vertex_cap, with_rect_continuation};
         let c = &self.options.convert;
         let config = MslConfig {
-            bounds_check: c.compatibility_flags & 1 != 0,
+            // This fragment writes only through a texture atomic. Its UAV still
+            // selects the checked translator, which changes the buffer reads
+            // from the reference deck capture. Keep its original read form.
+            bounds_check: !driver_ir && c.compatibility_flags & 1 != 0,
             position_invariant: c.compatibility_flags & 16 != 0,
             dual_source: c.dual_source,
             root_views_tables: self.options.root_views == RootViews::Tables,
@@ -959,6 +980,7 @@ impl Translator {
         }
         let started = Instant::now();
         let library = match msl::compiler() {
+            Some(compiler) if driver_ir => msl::assemble_ir(compiler, &out.source, true),
             Some(compiler) => msl::compile_kept(self.cache.as_deref(), compiler, &out.source),
             None if config.air => Err("the Metal toolchain is not installed (xcodebuild -downloadComponent MetalToolchain): AIR text cannot be assembled".to_owned()),
             None => Ok(out.source.into_bytes()),

@@ -322,6 +322,10 @@ pub static KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// `text` (AIR as LLVM text, `victory_shader`'s `air.rs`) as a metallib: the toolchain's
 /// `air-as`, then `metallib`. They lie beside the `metal` compiler.
 pub fn assemble(compiler: &Path, text: &str) -> Result<Vec<u8>, String> {
+    assemble_ir(compiler, text, false)
+}
+
+pub(crate) fn assemble_ir(compiler: &Path, text: &str, use_driver: bool) -> Result<Vec<u8>, String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tools = compiler.parent().ok_or("the compiler has no directory")?;
@@ -338,7 +342,11 @@ pub fn assemble(compiler: &Path, text: &str) -> Result<Vec<u8>, String> {
         let out = Command::new(tools.join(tool)).args(extra).arg(from).arg("-o").arg(to).output().map_err(|e| format!("{tool}: {e}"))?;
         if out.status.success() { Ok(()) } else { Err(format!("{tool}: {}", String::from_utf8_lossy(&out.stderr))) }
     };
-    let result = if air_opt_enabled() {
+    let result = if use_driver {
+        run("metal", &["-mmacosx-version-min=15.0", "-x", "ir", "-c"], &input, &object)
+            .and_then(|()| run("metallib", &[], &object, &output))
+            .and_then(|()| std::fs::read(&output).map_err(|e| format!("{}: {e}", output.display())))
+    } else if air_opt_enabled() {
         run("air-as", &[], &input, &object)
             .and_then(|()| run("air-opt", &["-O2"], &object, &opted))
             .and_then(|()| run("metallib", &[], &opted, &output))

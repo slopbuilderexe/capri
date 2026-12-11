@@ -1053,6 +1053,33 @@ struct Heaps {
     samplers: Option<std::sync::Arc<Mirror>>,
 }
 
+/// Called after binding so a newly published depth view is visible on the first phone frame.
+fn remap_depth_input(host: &Host, pixel: &MetalShader, root: &RootArguments, heaps: &Heaps, target: &Target) -> Result<(), Skip> {
+    let mut sources = pixel.used.iter().filter(|u| u.kind == ResourceType::Srv);
+    let input = sources.next().filter(|u| u.root == RootType::Table && sources.next().is_none())
+        .ok_or("depth remap input layout is unresolved")?;
+    let handle = table(root, input.slot)
+        .and_then(|t| t.checked_add(u64::from(input.table_offset_dwords) * 4))
+        .ok_or("depth remap input is unresolved")?;
+    let active = heaps.views.as_ref().ok_or("depth remap input heap is missing")?;
+    let offset = handle.checked_sub(active.start_handle())
+        .filter(|offset| *offset < active.title_bytes() as u64 && offset % 32 == 0)
+        .ok_or("depth remap input is outside its view heap")?;
+    let direct = if pixel.direct() {
+        Some(super::direct::sampled_texture(handle).ok_or("depth remap input is unresolved")?)
+    } else {
+        None
+    };
+    let (mirror, index) = if let Some((id, _)) = direct
+        && super::direct::stage3() && super::direct::ever_picked()
+    {
+        (heaps::of_ids(host).ok_or("depth remap input is unresolved")?, id)
+    } else {
+        (active, (offset / 32) as u32)
+    };
+    mirror.remap_input(index, direct.map(|(_, resource)| resource), &target.texture)
+}
+
 impl Heaps {
     /// The byte offset of a table in the heap it lies in.
     fn offset(&self, handle: u64) -> u32 {
@@ -3879,13 +3906,7 @@ impl Run<'_> {
         if super::blame::skipped(&geometry.hash) {
             return Err("a program whose command buffer the GPU did not finish (skipped since)");
         }
-        // (`XH_GPU_SKIP_SHADERS` names pixel stages too; `skip_remap_depth`
-        // skips `PS_RemapDepth_276d4131`, which otherwise zeros scene depth
-        // when opening the phone inside a vehicle.)
-        if !self.wireframe
-            && let Some(Ok(pixel)) = &pipeline.pixel
-            && (super::blame::skipped(&pixel.hash) || super::standin::skip_remap_depth(&pixel.hash))
-        {
+        if !self.wireframe && let Some(Ok(pixel)) = &pipeline.pixel && super::blame::skipped(&pixel.hash) {
             return Err("a pixel stage on the skip list");
         }
         for stage in pipeline.geometry.iter().chain(match &pipeline.pixel { Some(Ok(p)) if !self.wireframe => Some(p), _ => None }).filter(|s| !s.atomic_sites.is_empty()) {
@@ -4206,6 +4227,19 @@ impl Run<'_> {
             pass.resident = resident;
         }
         bound?;
+        if !variant.wireframe && let Some(Ok(pixel)) = &pipeline.pixel
+            && super::standin::guard_remap_depth(&pixel.hash)
+            && let Some(target) = &state.targets.depth
+        {
+            let result = remap_depth_input(host, pixel, record.root(), &heaps, target);
+            // One message on first use and whenever the decision changes.
+            static LAST: Mutex<Option<Result<(), Skip>>> = Mutex::new(None);
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last.replace(result) != Some(result) {
+                tracing::info!(frame = self.frame, depth_target = ?target.size(), decision = ?result, "phone depth remap");
+            }
+            result?;
+        }
         if let Some(program) = &flow {
             super::flow::draw(program, state, overlay);
         }

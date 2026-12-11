@@ -324,6 +324,32 @@ pub(crate) struct Variant {
     pub(crate) continuation: bool,
 }
 
+impl Graphics {
+    /// Initial pass shape for a never-drawn stream. Later draws can bind
+    /// different formats, whose observed variants are also warmed.
+    fn declared_variant(&self) -> Option<Variant> {
+        use super::format::{self, Class};
+        let mut variant = Variant {
+            color: [0; 8], title_targets: self.target_count.try_into().ok()?,
+            depth: 0, stencil: 0, samples: self.samples.max(1),
+            wireframe: false, continuation: false,
+        };
+        for (slot, &dxgi) in variant.color.get_mut(..self.target_count as usize)?.iter_mut().zip(&self.target_formats) {
+            if dxgi == 0 { continue; }
+            let format = format::of(dxgi, false)?;
+            if format.class != Class::Color { return None; }
+            *slot = format.metal.0;
+        }
+        if self.depth_format != 0 {
+            let format = format::of(self.depth_format, true)?;
+            if !matches!(format.class, Class::Depth | Class::DepthStencil) { return None; }
+            variant.depth = format.metal.0;
+            if format.class == Class::DepthStencil { variant.stencil = variant.depth; }
+        }
+        Some(variant)
+    }
+}
+
 type RenderState = super::Shared<ProtocolObject<dyn MTLRenderPipelineState>>;
 
 /// A hasher for small keys of this backend's own (addresses, pipeline
@@ -638,11 +664,11 @@ impl HostPipeline {
     /// A render state of the list of pipelines drawn with (`super::drawn`),
     /// made ahead of its first draw by a worker. One Metal refuses is not
     /// kept: the draw that needs it asks again and gets the refusal logged.
-    fn prebuild(&self, host: &Host, description: &Description, variant: &Variant) {
+    fn prebuild(&self, host: &Host, description: &Description, variant: &Variant) -> bool {
         {
             let mut variants = self.variants.lock().unwrap_or_else(|e| e.into_inner());
-            if variants.contains_key(variant) {
-                return;
+            if let Some(existing) = variants.get(variant) {
+                return existing.is_ok();
             }
             variants.insert(*variant, Err(PENDING.clone()));
         }
@@ -655,10 +681,12 @@ impl HostPipeline {
             Ok(state) => {
                 super::drawn::PREBUILT_STATES.fetch_add(1, Relaxed);
                 variants.insert(*variant, Ok(state));
+                true
             }
             Err(_) => {
                 super::drawn::PREBUILT_REFUSED.fetch_add(1, Relaxed);
                 variants.remove(variant);
+                false
             }
         }
     }
@@ -1208,6 +1236,41 @@ impl State {
     /// worker from now, so that the first draw with it mostly finds them
     /// made.
     pub(crate) fn prepare(&self, host: &'static Host, shaders: Vec<Arc<crate::pipeline::Shader>>) {
+        static FULL_WARMUP: OnceLock<bool> = OnceLock::new();
+        if *FULL_WARMUP.get_or_init(|| std::env::var("XH_GPU_FULL_WARMUP").as_deref() == Ok("1")) {
+            // Compile on the submitting thread: the producer cannot accumulate a
+            // queue of 95k descriptions or retain the temporary Metal pipelines.
+            // Shader translation uses the same disk cache and linkage as gameplay.
+            static COUNTS: Mutex<(u64, u64)> = Mutex::new((0, 0));
+            static STARTED: AtomicU64 = AtomicU64::new(0);
+            {
+                let counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+                let started = STARTED.fetch_add(1, Relaxed) + 1;
+                eprintln!("capri_warm_processed={} capri_warm_failed={} capri_warm_started={}", counts.0, counts.1, started);
+            }
+            let prepared = objc2::rc::autoreleasepool(|_| {
+                let Ok(pipeline) = HostPipeline::new(host, &self.description, shaders.iter().map(|s| (s.stage, s.hash.as_str(), s.container()))) else { return false };
+                if pipeline.pixel_unavailable().is_some() { return false; }
+                if pipeline.compute.is_some() { return true; }
+                let mut variants: Vec<_> = super::drawn::listed(pipeline.key).into_iter().filter_map(|entry| match entry {
+                    super::drawn::Entry::Render(v) => Some(v),
+                    super::drawn::Entry::Compute => None,
+                }).collect();
+                if let Some(v) = self.description.graphics.as_ref().and_then(Graphics::declared_variant) {
+                    if !variants.contains(&v) { variants.push(v); }
+                }
+                let mut ok = !variants.is_empty();
+                for v in variants {
+                    ok &= pipeline.prebuild(host, &self.description, &v);
+                }
+                ok
+            });
+            let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+            counts.0 += 1;
+            counts.1 += u64::from(!prepared);
+            eprintln!("capri_warm_processed={} capri_warm_failed={} capri_warm_started={}", counts.0, counts.1, STARTED.load(Relaxed));
+            return;
+        }
         static EAGER: OnceLock<bool> = OnceLock::new();
         // `XH_GPU_EAGER_SHADERS=0`: stages are translated at the first draw.
         if !*EAGER.get_or_init(|| std::env::var("XH_GPU_EAGER_SHADERS").map_or(true, |v| v != "0")) || !shader::available() {
@@ -1554,6 +1617,18 @@ mod tests {
         // SAFETY: a whole subobject.
         unsafe { g.read(11, sub(11, &[0, 1, 2, 0, 0xffff, 1, 1, 1, 8, 1, 1, 1, 8]).as_ptr()) };
         assert_eq!((g.depth_enable, g.depth_write, g.depth_bounds), (false, true, false));
+    }
+
+    #[test]
+    fn warmup_variant_preserves_sparse_targets_depth_stencil_and_samples() {
+        use objc2_metal::MTLPixelFormat as P;
+        let mut g = Graphics { target_count: 3, depth_format: 45, samples: 4, ..Graphics::default() };
+        g.target_formats[..3].copy_from_slice(&[28, 0, 10]);
+        let v = g.declared_variant().unwrap();
+        assert_eq!(&v.color[..3], &[P::RGBA8Unorm.0, 0, P::RGBA16Float.0]);
+        assert_eq!((v.depth, v.stencil, v.samples), (P::Depth32Float_Stencil8.0, P::Depth32Float_Stencil8.0, 4));
+        g.target_count = 9;
+        assert!(g.declared_variant().is_none());
     }
 
     #[test]

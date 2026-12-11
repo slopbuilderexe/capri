@@ -297,10 +297,25 @@ struct ScratchSlot {
     last_used_frame: u64,
 }
 
+/// CPU-written jobs followed by GPU-written fingerprints. Each batch owns its
+/// shared allocation until its command buffer completes and the CPU reads it.
+struct HashBuffer {
+    buffer: Buffer,
+    result_offset: usize,
+}
+
+impl HashBuffer {
+    fn new(host: &Host, count: usize) -> Option<Self> {
+        let result_offset = count.checked_mul(size_of::<HashJob>())?.checked_next_multiple_of(256)?;
+        let bytes = result_offset.checked_add(count.checked_mul(size_of::<u64>())?)?;
+        let buffer = Shared(host.device.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)?);
+        Some(Self { buffer, result_offset })
+    }
+}
+
 struct InFlightHashBatch {
     commands: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-    _job_buf: Buffer,
-    out_buf: Buffer,
+    hash: HashBuffer,
     _retained_src: Vec<Buffer>,
     targets: Vec<PendingHashTarget>,
 }
@@ -441,7 +456,7 @@ fn flush_locked(state: &mut DetileState, wait: bool) {
     HAS_PENDING.store(false, Relaxed);
 
     // If upload baseline hash jobs were attached to this batch, dispatch them before ending compute.
-    let mut attached_hash: Option<(Buffer, Buffer, Vec<PendingHashTarget>)> = None;
+    let mut attached_hash: Option<(HashBuffer, Vec<PendingHashTarget>)> = None;
     if !batch.hash_jobs.is_empty() {
         let host_opt = {
             #[cfg(test)]
@@ -459,16 +474,12 @@ fn flush_locked(state: &mut DetileState, wait: bool) {
         {
             let count = batch.hash_jobs.len();
             let jobs_bytes = count * size_of::<HashJob>();
-            let out_bytes = count * size_of::<u64>();
-            if let (Some(job_buf), Some(out_buf)) = (
-                host.device.newBufferWithLength_options(jobs_bytes, MTLResourceOptions::StorageModeShared),
-                host.device.newBufferWithLength_options(out_bytes, MTLResourceOptions::StorageModeShared),
-            ) {
-                // SAFETY: `job_buf` has `jobs_bytes` bytes of shared memory.
+            if let Some(hash) = HashBuffer::new(host, count) {
+                // SAFETY: the input region holds exactly this many jobs before the result offset.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         batch.hash_jobs.as_ptr().cast::<u8>(),
-                        job_buf.contents().as_ptr().cast::<u8>(),
+                        hash.buffer.0.contents().as_ptr().cast::<u8>(),
                         jobs_bytes,
                     );
                 }
@@ -476,8 +487,8 @@ fn flush_locked(state: &mut DetileState, wait: bool) {
                 batch.compute.setComputePipelineState(&hash_pso.0);
                 // SAFETY: buffers 0 and 1 match `fingerprint_batch`, buffer 2 holds `job_count`.
                 unsafe {
-                    batch.compute.setBuffer_offset_atIndex(Some(&job_buf), 0, 0);
-                    batch.compute.setBuffer_offset_atIndex(Some(&out_buf), 0, 1);
+                    batch.compute.setBuffer_offset_atIndex(Some(&hash.buffer.0), 0, 0);
+                    batch.compute.setBuffer_offset_atIndex(Some(&hash.buffer.0), hash.result_offset, 1);
                     batch.compute.setBytes_length_atIndex(
                         NonNull::new_unchecked((&raw const count_u32).cast_mut().cast()),
                         size_of::<u32>(),
@@ -490,7 +501,7 @@ fn flush_locked(state: &mut DetileState, wait: bool) {
                 );
                 GPU_HASH_BATCHES.fetch_add(1, Relaxed);
                 GPU_HASH_JOBS.fetch_add(count as u64, Relaxed);
-                attached_hash = Some((Shared(job_buf), Shared(out_buf), batch.hash_targets));
+                attached_hash = Some((hash, batch.hash_targets));
             }
         }
     }
@@ -545,11 +556,10 @@ fn flush_locked(state: &mut DetileState, wait: bool) {
     batch.commands.commit();
     GPU_BATCHES.fetch_add(1, Relaxed);
 
-    if let Some((job_buf, out_buf, targets)) = attached_hash {
+    if let Some((hash, targets)) = attached_hash {
         state.hash_batches.push_back(InFlightHashBatch {
             commands: batch.commands.clone(),
-            _job_buf: job_buf,
-            out_buf,
+            hash,
             _retained_src: batch.retained_src,
             targets,
         });
@@ -798,42 +808,35 @@ pub(crate) fn submit_fingerprints(host: &Host, reqs: Vec<FingerprintReq>) -> boo
     }
     let Some((_, hash_pso)) = pipelines(host) else { return false };
     let count = reqs.len();
-    let jobs_bytes = count * size_of::<HashJob>();
-    let out_bytes = count * size_of::<u64>();
-    let Some(job_buf) = host.device.newBufferWithLength_options(jobs_bytes, MTLResourceOptions::StorageModeShared) else { return false };
-    let Some(out_buf) = host.device.newBufferWithLength_options(out_bytes, MTLResourceOptions::StorageModeShared) else { return false };
+    let Some(hash) = HashBuffer::new(host, count) else { return false };
     let Some(commands) = host.queue.commandBuffer() else { return false };
     let Some(compute) = commands.computeCommandEncoder() else { return false };
 
-    let mut jobs = Vec::with_capacity(count);
+    let jobs = hash.buffer.0.contents().as_ptr().cast::<HashJob>();
     let mut targets = Vec::with_capacity(count);
     let mut retained_src = Vec::new();
     let mut seen_ptrs = HashSet::new();
     let mut bytes = 0u64;
 
-    for r in reqs {
+    for (index, r) in reqs.into_iter().enumerate() {
         let ptr = Retained::as_ptr(&r.src_view.buffer.0) as *const () as usize;
         if seen_ptrs.insert(ptr) {
             compute.useResource_usage(ProtocolObject::from_ref(&*r.src_view.buffer.0), MTLResourceUsage::Read);
             retained_src.push(r.src_view.buffer.clone());
         }
         let gpu_addr = r.src_view.buffer.0.gpuAddress() + r.src_view.offset as u64;
-        jobs.push(HashJob { src_gpu_addr: gpu_addr, byte_len: r.byte_len, whole: u32::from(r.whole) });
+        // SAFETY: the first region holds count aligned jobs and the GPU has not been submitted.
+        unsafe { jobs.add(index).write(HashJob { src_gpu_addr: gpu_addr, byte_len: r.byte_len, whole: u32::from(r.whole) }) };
         targets.push(PendingHashTarget { texture: r.texture, upload_gen: r.upload_gen, baseline: false });
         bytes += if r.whole { u64::from(r.byte_len) } else { u64::from((r.byte_len / 64).min(256) * 64) };
-    }
-
-    // SAFETY: `job_buf` has `jobs_bytes` bytes of shared memory.
-    unsafe {
-        std::ptr::copy_nonoverlapping(jobs.as_ptr().cast::<u8>(), job_buf.contents().as_ptr().cast::<u8>(), jobs_bytes);
     }
 
     let count_u32 = count as u32;
     compute.setComputePipelineState(&hash_pso.0);
     // SAFETY: buffers 0 and 1 match `fingerprint_batch`, buffer 2 holds `job_count`.
     unsafe {
-        compute.setBuffer_offset_atIndex(Some(&job_buf), 0, 0);
-        compute.setBuffer_offset_atIndex(Some(&out_buf), 0, 1);
+        compute.setBuffer_offset_atIndex(Some(&hash.buffer.0), 0, 0);
+        compute.setBuffer_offset_atIndex(Some(&hash.buffer.0), hash.result_offset, 1);
         compute.setBytes_length_atIndex(
             NonNull::new_unchecked((&raw const count_u32).cast_mut().cast()),
             size_of::<u32>(),
@@ -854,8 +857,7 @@ pub(crate) fn submit_fingerprints(host: &Host, reqs: Vec<FingerprintReq>) -> boo
     let mut state = DETILE.lock().unwrap_or_else(|e| e.into_inner());
     state.hash_batches.push_back(InFlightHashBatch {
         commands,
-        _job_buf: Shared(job_buf),
-        out_buf: Shared(out_buf),
+        hash,
         _retained_src: retained_src,
         targets,
     });
@@ -889,8 +891,8 @@ pub(crate) fn poll_fingerprints() {
             continue;
         }
         let n = batch.targets.len();
-        // SAFETY: `out_buf` is `StorageModeShared`, holds `n` `u64`s, and the GPU finished.
-        let hashes = unsafe { std::slice::from_raw_parts(batch.out_buf.0.contents().as_ptr().cast::<u64>(), n) };
+        // SAFETY: the shared result region holds n aligned u64 values and the GPU finished.
+        let hashes = unsafe { std::slice::from_raw_parts(batch.hash.buffer.0.contents().as_ptr().byte_add(batch.hash.result_offset).cast::<u64>(), n) };
         for (target, &hash) in batch.targets.into_iter().zip(hashes) {
             if let Some(tex) = target.texture.upgrade()
                 && tex.apply_gpu_fingerprint(hash, target.upload_gen, target.baseline)
@@ -947,19 +949,16 @@ mod tests {
     fn run_gpu_hash(host: &Host, buf: &ProtocolObject<dyn MTLBuffer>, offset: usize, len: u32, whole: bool) -> u64 {
         let (_, hash_pso) = pipelines(host).expect("hash pipeline");
         let job = HashJob { src_gpu_addr: buf.gpuAddress() + offset as u64, byte_len: len, whole: u32::from(whole) };
-        let job_buf = host.device.newBufferWithLength_options(size_of::<HashJob>(), MTLResourceOptions::StorageModeShared).unwrap();
-        let out_buf = host.device.newBufferWithLength_options(size_of::<u64>(), MTLResourceOptions::StorageModeShared).unwrap();
-        unsafe {
-            std::ptr::copy_nonoverlapping((&raw const job).cast::<u8>(), job_buf.contents().as_ptr().cast::<u8>(), size_of::<HashJob>());
-        }
+        let hash = HashBuffer::new(host, 1).unwrap();
+        unsafe { hash.buffer.0.contents().as_ptr().cast::<HashJob>().write(job) };
         let cmd = host.queue.commandBuffer().unwrap();
         let enc = cmd.computeCommandEncoder().unwrap();
         let count = 1u32;
         enc.useResource_usage(ProtocolObject::from_ref(buf), MTLResourceUsage::Read);
         enc.setComputePipelineState(&hash_pso.0);
         unsafe {
-            enc.setBuffer_offset_atIndex(Some(&job_buf), 0, 0);
-            enc.setBuffer_offset_atIndex(Some(&out_buf), 0, 1);
+            enc.setBuffer_offset_atIndex(Some(&hash.buffer.0), 0, 0);
+            enc.setBuffer_offset_atIndex(Some(&hash.buffer.0), hash.result_offset, 1);
             enc.setBytes_length_atIndex(NonNull::new_unchecked((&raw const count).cast_mut().cast()), size_of::<u32>(), 2);
         }
         enc.dispatchThreadgroups_threadsPerThreadgroup(
@@ -970,7 +969,7 @@ mod tests {
         cmd.commit();
         cmd.waitUntilCompleted();
         assert_eq!(cmd.status(), MTLCommandBufferStatus::Completed);
-        unsafe { *out_buf.contents().as_ptr().cast::<u64>() }
+        unsafe { *hash.buffer.0.contents().as_ptr().byte_add(hash.result_offset).cast::<u64>() }
     }
 
     /// Verifies GPU detile matches `victory_formats::Layout::detile` bit-for-bit

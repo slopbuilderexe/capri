@@ -82,14 +82,19 @@ vertex Corner xh_present_vertex(uint id [[vertex_id]]) {
 fragment float4 xh_present_plane(Corner in [[stage_in]], texture2d<float> plane [[texture(0)]], sampler s [[sampler(0)]],
                                  constant Parameters &parameters [[buffer(0)]]) {
     float2 uv = mix(parameters.source.xy, parameters.source.zw, in.uv);
-    float3 e = plane.sample(s, uv).rgb;
+    // Dynamic resolution can leave padding outside the active image. Keep
+    // bilinear footprints and sharpening taps within the active texel centers.
+    float2 texel = 1.0 / float2(plane.get_width(), plane.get_height());
+    float2 mid = (parameters.source.xy + parameters.source.zw) * 0.5;
+    float2 radius = max(abs(parameters.source.zw - parameters.source.xy) * 0.5 - texel * 0.5, 0.0);
+    float2 lo = mid - radius, hi = mid + radius;
+    float3 e = plane.sample(s, clamp(uv, lo, hi)).rgb;
     float sharp = parameters.color.y;
     if (sharp > 0.001) {
-        float2 inv = float2(1.0 / max(float(plane.get_width()), 1.0), 1.0 / max(float(plane.get_height()), 1.0));
-        float3 b = plane.sample(s, uv + float2(0.0, -inv.y)).rgb;
-        float3 d = plane.sample(s, uv + float2(-inv.x, 0.0)).rgb;
-        float3 f = plane.sample(s, uv + float2(inv.x, 0.0)).rgb;
-        float3 h = plane.sample(s, uv + float2(0.0, inv.y)).rgb;
+        float3 b = plane.sample(s, clamp(uv - float2(0, texel.y), lo, hi)).rgb;
+        float3 d = plane.sample(s, clamp(uv - float2(texel.x, 0), lo, hi)).rgb;
+        float3 f = plane.sample(s, clamp(uv + float2(texel.x, 0), lo, hi)).rgb;
+        float3 h = plane.sample(s, clamp(uv + float2(0, texel.y), lo, hi)).rgb;
         float3 mn4 = min(e, min(min(b, d), min(f, h)));
         float3 mx4 = max(e, max(max(b, d), max(f, h)));
         // Luma-weighted RCAS lobe (capped at -0.1875 to prevent ringing on edges).
@@ -99,7 +104,8 @@ fragment float4 xh_present_plane(Corner in [[stage_in]], texture2d<float> plane 
         float hit_min = mn_l / max(4.0 * mx_l, 1e-4);
         float hit_max = (1.0 - mx_l) / max(4.0 * (1.0 - mn_l), 1e-4);
         float lobe = clamp(-min(hit_min, hit_max), -0.1875, 0.0) * sharp;
-        e = clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 0.0, 1.0);
+        // Bound each channel to the sampled neighborhood to avoid bright or tinted halos.
+        e = clamp((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), mn4, mx4);
     }
     return float4(clamp(e * parameters.color.x, 0.0, 1.0), 1.0);
 }

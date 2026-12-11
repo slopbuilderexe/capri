@@ -1255,12 +1255,13 @@ fn put_texture(t: &Tables, id: u32, resource: u64, low: u32, flags: u32) {
     if id == 0 || id >= d::TEXTURE_IDS {
         return;
     }
-    // SAFETY: inside the table.
+    // SAFETY: shared Metal buffer, 16-byte entries aligned to 8 bytes.
+    // CPU publication can overlap descriptor checks on the submission thread.
     unsafe {
         let e = t.textures.contents().as_ptr().cast::<u8>().add((id * d::TEXTURE_ENTRY_BYTES) as usize);
-        e.add(8).cast::<u32>().write_unaligned(low);
-        e.add(12).cast::<u32>().write_unaligned(flags);
-        e.cast::<u64>().write_unaligned(resource);
+        (*e.add(8).cast::<AtomicU32>()).store(low, Relaxed);
+        (*e.add(12).cast::<AtomicU32>()).store(flags, Relaxed);
+        (*e.cast::<AtomicU64>()).store(resource, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -1791,14 +1792,6 @@ pub(crate) fn check_slot(program: &str, handle: u64, entry: [u64; 3], repair: bo
     let mirror_null_buffer = address == 0 || address == t.null[0];
     let mirror_null_texture = resource == 0 || resource == t.null[1];
     let page = |at: u64| -> u64 { page_slot(t, at).load(Relaxed) };
-    let texture = |id: u32| -> (u64, u32, u32) {
-        let id = id.min(d::TEXTURE_IDS - 1);
-        // SAFETY: inside the table.
-        unsafe {
-            let e = t.textures.contents().as_ptr().cast::<u8>().add((id * d::TEXTURE_ENTRY_BYTES) as usize);
-            (e.cast::<u64>().read_unaligned(), e.add(8).cast::<u32>().read_unaligned(), e.add(12).cast::<u32>().read_unaligned())
-        }
-    };
     if r[0] != d::TAG || r[3] & d::KIND_MASK == 0 {
         // (No words: reads as null. Right if the mirror has nothing there either.)
         if mirror_null_buffer && mirror_null_texture {
@@ -1838,7 +1831,7 @@ pub(crate) fn check_slot(program: &str, handle: u64, entry: [u64; 3], repair: bo
                 ok = false;
             }
             if typed || resource != 0 {
-                let (id, _, flags) = texture(r[5] >> 16);
+                let (id, _, flags) = texture_entry(t, r[5] >> 16);
                 if typed != (resource != 0) || (typed && id != resource) {
                     said(&WRONG_TYPED_ID, format_args!("{program} slot {handle:#x}: the mirror's texture-buffer object {resource:#x}, the record's (typed {typed}, id {}) {id:#x}", r[5] >> 16));
                     ok = false;
@@ -1856,7 +1849,7 @@ pub(crate) fn check_slot(program: &str, handle: u64, entry: [u64; 3], repair: bo
             }
         }
         d::KIND_TEXTURE => {
-            let (id, least, _) = texture(r[4]);
+            let (id, least, _) = texture_entry(t, r[4]);
             if mirror_null_texture {
                 // (Held back until resident, not made yet, or gone. Wrong only if the
                 // table still has a texture there.)
@@ -2030,10 +2023,14 @@ pub(crate) fn page_key(page: u32, writes: bool) -> usize {
 /// Entry `id` of the texture table as it is: the texture, the least level's bits, the flags.
 fn texture_entry(t: &Tables, id: u32) -> (u64, u32, u32) {
     let id = id.min(d::TEXTURE_IDS - 1);
-    // SAFETY: inside the table.
+    // SAFETY: same bounds, alignment and atomic field widths as put_texture.
     unsafe {
         let e = t.textures.contents().as_ptr().cast::<u8>().add((id * d::TEXTURE_ENTRY_BYTES) as usize);
-        (e.cast::<u64>().read_unaligned(), e.add(8).cast::<u32>().read_unaligned(), e.add(12).cast::<u32>().read_unaligned())
+        (
+            (*e.cast::<AtomicU64>()).load(std::sync::atomic::Ordering::Acquire),
+            (*e.add(8).cast::<AtomicU32>()).load(Relaxed),
+            (*e.add(12).cast::<AtomicU32>()).load(Relaxed),
+        )
     }
 }
 
@@ -2528,6 +2525,16 @@ pub(crate) mod flips {
 pub(crate) fn texture_slot(handle: u64) -> Option<u32> {
     let id = id_of(&record(handle));
     (id != 0).then_some(id)
+}
+
+/// The texture id and actual Metal resource sampled through this direct descriptor.
+pub(super) fn sampled_texture(handle: u64) -> Option<(u32, u64)> {
+    let r = record(handle);
+    let id = id_of(&r);
+    if id == 0 || r[3] & d::KIND_MASK != d::KIND_TEXTURE {
+        return None;
+    }
+    Some((id, texture_entry(tables()?, id).0))
 }
 
 /// A slot of the title's view heap (`count` slots from `start`) that holds no record: a

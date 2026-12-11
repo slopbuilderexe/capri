@@ -207,6 +207,7 @@ pub(crate) struct Upscale {
     pub(crate) depth: usize,
     pub(crate) motion: usize,
     pub(crate) exposure: usize,
+    pub(crate) reactive: usize,
     pub(crate) output: usize,
     /// Sub-pixel jitter of the camera, render pixels.
     pub(crate) jitter: [f32; 2],
