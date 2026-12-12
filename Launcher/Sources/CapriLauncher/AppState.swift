@@ -143,11 +143,19 @@ final class AppState: ObservableObject {
         }
     }
 
+    private func presetControls(_ key: String, _ preset: LauncherPreset) -> Bool {
+        switch key {
+        case "XH_PERF_MONITOR", "XH_SPRINT_MODE", "CAPRI_PREPARE_BEFORE_PLAY": return false
+        case "XH_GPU_FRAMEGEN": return preset.id == EnvCatalog.native15.id
+        default: return true
+        }
+    }
+
     var activePresetName: String? {
         for preset in EnvCatalog.presets where preset.renderMode == config.renderMode {
             let expected = EnvCatalog.values(for: preset)
             let matchesAll = EnvCatalog.all.allSatisfy { def in
-                if def.key == "XH_GPU_FRAMEGEN" && preset.id != EnvCatalog.native15.id { return true }
+                if !presetControls(def.key, preset) { return true }
                 let cur = config.envValues[def.key] ?? def.recommendedValue
                 let exp = expected[def.key] ?? def.recommendedValue
                 return cur == exp
@@ -164,7 +172,7 @@ final class AppState: ObservableObject {
     }
 
     func applyPreset(_ preset: LauncherPreset) {
-        config.envValues.merge(EnvCatalog.values(for: preset).filter { $0.key != "XH_GPU_FRAMEGEN" || preset.id == EnvCatalog.native15.id }) { _, new in new }
+        config.envValues.merge(EnvCatalog.values(for: preset).filter { presetControls($0.key, preset) }) { _, new in new }
         config.renderMode = preset.renderMode
         showBanner("Applied Preset: \(preset.name)", detail: preset.subtitle, isError: false)
     }
@@ -226,6 +234,7 @@ final class AppState: ObservableObject {
                 if currentBin.isEmpty || (!binExistsInDetected && !FileManager.default.isExecutableFile(atPath: currentBin)) {
                     self.config.xhostBinaryPath = report.defaultBinaryPath
                 }
+                self.refreshShaderState()
                 self.refreshDiscoveredSources()
                 if autoShowOnboardingIfInvalid && !report.isPlayable {
                     self.showOnboarding = true
@@ -268,42 +277,31 @@ final class AppState: ObservableObject {
     }
 
     func refreshShaderState() {
-        shaderState = ShaderStore.state(binaryPath: runtimePath)
+        let catalog = validationReport?.executablePath.flatMap { try? GameLauncherService.catalogURL(for: URL(fileURLWithPath: $0)) }
+        shaderState = ShaderStore.state(binaryPath: runtimePath, catalog: catalog)
     }
 
-    /// The Play button: asks once about preparing shaders when they were never prepared
-    /// for this runtime, else starts the game.
     func playTapped() {
         guard !isLaunching, warmup == nil, dataMoveText == nil else { return }
-        refreshShaderState()
-        let identity = runtimePath.map { ShaderStore.runtimeIdentity(binaryPath: $0) }
-        let asked = identity != nil && config.warmupDeclinedFor == identity
-        switch shaderState {
-        case .prepared, .partly:
+        if config.renderMode == .lit && config.envValues["CAPRI_PREPARE_BEFORE_PLAY"] != "0" {
+            startWarmup(playAfter: true)
+        } else {
             launchGame()
-        case .notPrepared, .otherRuntime:
-            if asked || config.renderMode == .null {
-                launchGame()
-            } else {
-                showWarmupPrompt = true
-            }
         }
     }
 
-    /// "Play without preparing": not asked again for this runtime build.
     func declineWarmupAndPlay() {
         showWarmupPrompt = false
-        if let path = runtimePath {
-            config.warmupDeclinedFor = ShaderStore.runtimeIdentity(binaryPath: path)
-        }
         launchGame()
     }
 
-    func launchGame() {
+    func launchGame(usingRuntime runtime: String? = nil) {
         guard !isLaunching, warmup == nil, dataMoveText == nil else { return }
         isLaunching = true
         launchStage = .preparing
-        let cfg = config
+        var launchConfig = config
+        if let runtime { launchConfig.xhostBinaryPath = runtime }
+        let cfg = launchConfig
         let rep = validationReport
         // (Off the main thread: finding the Metal compiler and copying a first save take
         // a moment, and the window is to show what is going on meanwhile.)
@@ -394,7 +392,7 @@ final class AppState: ObservableObject {
 
     // MARK: - Shader warm-up
 
-    func startWarmup() {
+    func startWarmup(playAfter: Bool = false) {
         showWarmupPrompt = false
         guard warmup == nil, !isLaunching, dataMoveText == nil else { return }
         if let pid = runningGamePID, kill(pid, 0) == 0 {
@@ -416,6 +414,7 @@ final class AppState: ObservableObject {
             let outcome = ShaderWarmupService.run(
                 config: cfg,
                 report: rep,
+                fullReplay: !playAfter,
                 isCancelled: { flag.isSet },
                 progress: { p in DispatchQueue.main.async { if self?.warmupCancel === flag { self?.warmup = p } } }
             )
@@ -428,7 +427,13 @@ final class AppState: ObservableObject {
                     self.warmupActivity = nil
                 }
                 self.refreshShaderState()
-                self.warmupSummary = Self.summary(of: outcome)
+                if playAfter, !flag.isSet, case .finished(_, _, 0, let runtime) = outcome,
+                   self.config.dumpFolderPath == cfg.dumpFolderPath, self.config.xhostBinaryPath == cfg.xhostBinaryPath,
+                   self.config.renderMode == cfg.renderMode, self.config.envValues == cfg.envValues {
+                    self.launchGame(usingRuntime: runtime)
+                } else {
+                    self.warmupSummary = Self.summary(of: outcome)
+                }
             }
         }
     }
@@ -447,10 +452,10 @@ final class AppState: ObservableObject {
 
     private static func summary(of outcome: ShaderWarmupService.Outcome) -> WarmupSummary {
         switch outcome {
-        case .finished(let seconds, let pipelines, let failures, let passes):
+        case .finished(let seconds, let pipelines, let failures, _):
             return WarmupSummary(
-                title: "Startup warm-up finished",
-                detail: "\(pipelines) prepared, \(failures) unsupported or failed in \(time(seconds)) over \(passes) game start(s). New render-pass formats can still require compilation.",
+                title: failures == 0 ? "Discovered pipelines prepared" : "Some pipelines could not be prepared",
+                detail: "\(pipelines) of \(pipelines + failures) discovered pipelines prepared in \(time(seconds)). \(failures) failed. New descriptions found during gameplay are saved for the next launch.",
                 isError: false
             )
         case .stopped(let seconds, let pipelines):

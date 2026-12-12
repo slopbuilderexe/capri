@@ -30,12 +30,9 @@ rustup target add aarch64-apple-darwin --toolchain stable
 rustc +stable --version
 ```
 
-Install Apple’s **Metal Shader Converter** before packaging to include shader translation in the app. The packager looks for `/usr/local/lib/libmetalirconverter.dylib`. If you installed it elsewhere, set `XH_METALIRCONVERTER` to the full path of the dylib in the same terminal. [Metal Shader Converter](https://developer.apple.com/metal/shader-converter/)
+For **Game Porting Toolkit 4.0 beta 4**, mount the downloaded disk image before building Capri. The packager extracts Apple’s ARM64-compatible macOS Metal Shader Converter from the mounted volume and embeds it in the app. You can eject the image after packaging. The native AIR renderer uses the converter for shaders that need the DXIL fallback. [Apple Game Porting Toolkit](https://developer.apple.com/games/game-porting-toolkit/)
 
-```bash
-# This should print “Converter found” before you package the app.
-test -r "${XH_METALIRCONVERTER:-/usr/local/lib/libmetalirconverter.dylib}" && echo "Converter found"
-```
+If the image is unmounted, the build uses the converter installed at `/usr/local/lib/libmetalirconverter.dylib`. To choose a specific version, set `XH_METALIRCONVERTER` to the full path of its macOS dylib before building.
 
 ### 2. Clone Capri and build FEXCore
 
@@ -75,7 +72,7 @@ codesign --verify --deep --strict ./Capri.app
 
 1. In the launcher, choose your own extracted game folder. Select the directory containing the game executable, the `.rpf` archives, and the populated `data/` directory. Game files are supplied separately.
 2. Review the launcher’s folder checks and resolve any missing required files. Use the bundled runtime for this build.
-3. Apply **Presets → This Mac**. To warm the shader cache before playing, run shader preparation. Select **Play** to start the game.
+3. Apply **Presets → This Mac** and select **Play**. In Lit mode, Capri prepares discovered pipelines automatically before the game starts. Later launches reuse successful preparations. See [Shader warm-up](#shader-warm-up) for the progress counts and retry options.
 
 ### Common build problems
 
@@ -91,24 +88,45 @@ Open **Presets → This Mac** in Play or Settings to apply the recommendation fo
 
 Capri uses the Mac model, chip generation, GPU width and unified memory to choose render scale, texture limits, shader workers and memory budgets. A MacBook Air has a lower sustained workload target than a MacBook Pro with the same chip. All gameplay presets enable Metal ray tracing. Frame generation starts off and switching presets preserves your choice. Wireframe is available under Render View.
 
+Choose **Play → Presets → Metal Quality** for a roughly 1280×720 scene reconstructed to 1920×1080 with temporal MetalFX, Metal ray tracing and mild sharpening. This preset prioritizes detail and can lower native FPS. You can toggle frame generation separately.
+
+Use **Play → MetalFX Profile** to change just the scene resolution. **Custom** uses your saved render scale. The named profiles request the following percentage of the output width and height. The Play screen shows the effective size after the console limit.
+
+| MetalFX profile | Requested scale | Scene at 1920×1080 output, Series S |
+| --- | ---: | ---: |
+| Ultra Quality | 77% | 1344×756 (capped) |
+| Quality | 67% | 1280×720 |
+| Balanced | 59% | 1129×635 |
+| Performance | 50% | 960×540 |
+| Ultra Performance | 33% | 640×360 |
+
+For fine detail, start with **Quality**. If GPU frame time is high, try **Balanced** in the same scene. Tune edge contrast separately with **Settings → RCAS Sharpening** in increments of 0.05. Changing the MetalFX profile keeps your ray tracing and frame generation selections.
+
+Press **F9** during play (**Fn+F9** on keyboards that use media keys) to show or hide the performance monitor. **Native** counts game frames and **Shown** counts presentations, including generated frames. The monitor also shows average native frame time, GPU time, process CPU usage and RAM. Set its startup state with **In-Game Performance Monitor** in Settings.
+
+On Macs with limited unified memory, Capri reuses shared buffers for texture change checks and releases idle texture upload buffers as GPU memory pressure rises. This happens automatically at your chosen texture quality. To compare performance between builds, use the same scene, render scale and MetalFX profile, and compare **Native** FPS and frame time.
+
+With the default gameplay bindings, hold **Shift** while moving with **WASD** to sprint. Release Shift and press it again while moving to send another left-stick click. If your in-game layout uses A for sprint, select **Settings → Keyboard Sprint Mode → Tap A repeatedly** or **Hold A** to match. You can rebind **Sprint** in the launcher.
+
 Select **Native 15 FPS Target** to render at 640×360 with Metal ray tracing and upscale to 1280×720. Selecting it turns frame generation off. The runtime reduces background texture work after three late world frames and restores it after eight frames at or below 60 ms. The game log reports how many real world frames met the 66.7 ms target.
 
 On Series S, the launcher sizes internal render targets within 1344×756, the largest dimensions validated by the project’s gameplay runs. At 1080p output the maximum scale is 70%. At 1280×720 output it is 100%. With upscaling disabled, the launcher fits the output itself within those internal dimensions. These are starting settings for tuning, and performance varies by game scene.
 
 ## Shader warm-up
 
-Run shader preparation from the launcher with a game folder selected. The headless
-runtime prepares each pipeline description submitted by the title, including compute
-pipelines and graphics pipelines using their declared and previously observed
-render-pass formats. The progress count includes unsupported descriptions, which
-are also reported separately. Repeated submissions count again.
+With **Prepare Discovered Pipelines Before Play** enabled (the default for Lit play), press **Play**. Capri first asks the runtime to prepare the saved catalog on Metal. If the catalog is empty, it runs the opening with a scratch save at 1920×1080 output and Quality render scale, as required by the opening’s FSR shader tables. Even if the opening exits early, Capri prepares any descriptions it saved. Normal gameplay uses your selected display settings and records new descriptions for the next launch.
 
-The bar tracks submissions received in the current pass. Once those are processed,
-the launcher allows 45 quiet seconds for the next batch and at least two minutes
-for startup and scripted inputs. Seven minutes without progress while work is
-outstanding or before the first submission ends an incomplete pass. Cached
-shader translations can be reused across starts. Levels and attachment formats
-that the title only introduces later can still require compilation during play.
+Play uses incremental preparation by default. The first pass with this version builds a per-pipeline history. Later launches reuse successful entries for the same runtime, Metal device and settings, and check new descriptions, changed render-pass variants and previous failures. The progress card shows how many were already prepared, how many were checked this run and how many failed. Repeated submissions of the same shader stages, root layout and graphics state count once. Each graphics pipeline must build its declared and previously observed render-pass variants to count as prepared. The total depends on what this installation has encountered.
+
+During preparation, each worker reuses recently verified shader containers across pipeline descriptions. After at least five seconds of progress, the launcher estimates the remaining time from the observed processing rate. It hides the estimate if progress stalls.
+
+Play continues automatically when every entry succeeds. If preparation stops or Metal refuses an entry, the summary lets you retry or play anyway. Failure reasons and pipeline identifiers are in `Warmup/warmup.log` in Capri’s data folder. **Settings → Run Full Preparation** rechecks every description and refreshes its history. Catalogs and their shader containers stay in the local shader cache.
+
+## Record a graphics issue
+
+1. In **Play**, enable **Record Test Run (Shots + Stats)** before launching. Reproduce the issue and exit the game.
+2. Open **Collect Data** and choose the recorded session marked **Screenshots Available**. For intermittent flicker, choose **Screenshot Packaging → Raw Original BMP/PNG Files** to include every captured frame.
+3. Select **Collect & Create Zip**. The archive is saved in `collected_runs/` under your selected game folder. The original recording is in `analysis/host/launcher_runs/` under the same folder.
 
 ## Project Layout
 

@@ -111,6 +111,23 @@ sys.exit(1 if bad else 0)
 ' "$1" "$ROOT_DIR"
 }
 
+# Use Apple's standalone macOS converter from the mounted GPTK release.
+# Expand only the package. Packaging never requires a system-wide install.
+CONVERTER_SRC="${XH_METALIRCONVERTER:-/usr/local/lib/libmetalirconverter.dylib}"
+GPTK_PKG="/Volumes/Game Porting Toolkit/Metal Shader Converter 4.0 beta 4.pkg"
+if [ -z "${XH_METALIRCONVERTER:-}" ] && [ -f "$GPTK_PKG" ]; then
+  CONVERTER_TMP="$(mktemp -d)"
+  trap 'rm -rf "$CONVERTER_TMP"' EXIT
+  /usr/sbin/pkgutil --expand-full "$GPTK_PKG" "$CONVERTER_TMP/expanded"
+  CONVERTER_SRC="$CONVERTER_TMP/expanded/MetalShaderConverter.pkg/Payload/usr/local/lib/libmetalirconverter.dylib"
+fi
+if [ -f "$CONVERTER_SRC" ]; then
+  lipo -verify_arch arm64 "$CONVERTER_SRC" || { echo "ERROR: converter requires an arm64 slice" >&2; exit 1; }
+elif [ -n "${XH_METALIRCONVERTER:-}" ] || [ -f "$GPTK_PKG" ]; then
+  echo "ERROR: the selected macOS Metal Shader Converter is missing" >&2
+  exit 1
+fi
+
 echo "==> Building $APP_NAME (ARM64 Release)..."
 cd "$SCRIPT_DIR"
 swift build -c release --arch arm64
@@ -150,7 +167,6 @@ chmod +x "$RUNTIME_DIR/xhost"
 scrub_binary "$RUNTIME_DIR/xhost"
 codesign --force --sign - "$RUNTIME_DIR/xhost"
 
-CONVERTER_SRC="${XH_METALIRCONVERTER:-/usr/local/lib/libmetalirconverter.dylib}"
 if [ -f "$CONVERTER_SRC" ]; then
   echo "==> Embedding Apple Metal Shader Converter (libmetalirconverter.dylib)..."
   cp -p "$CONVERTER_SRC" "$RUNTIME_DIR/libmetalirconverter.dylib"

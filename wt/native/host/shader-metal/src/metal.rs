@@ -93,7 +93,7 @@ impl Function {
 }
 
 /// `D3D12_INPUT_ELEMENT_DESC`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct InputElement {
     pub semantic: String,
     pub index: u32,

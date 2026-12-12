@@ -20,11 +20,11 @@
 //!    immediate drawable (`t = 0`), composites `curr_scene` + 4K Plane 1 HUD into a
 //!    ping-pong `staged_real` texture in the same command buffer, commits without waiting,
 //!    and hands `staged_real` to the background `xh-fg-pacer` thread to present at
-//!    `t + 0.5 * ema_dt` (or immediately if Frame `N+1` arrives earlier).
+//!    `t + 0.5 * ema_dt` from GPU completion. A late batch yields to the next native frame.
 
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use objc2::rc::{Retained, autoreleasepool};
@@ -37,7 +37,7 @@ use objc2_metal::{
     MTLResource, MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
     MTLTextureUsage,
 };
-use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{CACurrentMediaTime, CAMetalDrawable, CAMetalLayer};
 
 use super::record::Upscale;
 use super::stats::{C, add};
@@ -96,23 +96,24 @@ pub(crate) fn shot_enabled() -> bool {
     })
 }
 
-/// `XH_GPU_FRAMEGEN_MAX_LATENCY_MS` (default `20` ms, clamped `4..=64`): hard ceiling on
-/// total synthetic-frame pacing delay before presenting the latest real frame `F_N`.
-fn max_pace_budget_s() -> f32 {
-    static MAX_S: OnceLock<f32> = OnceLock::new();
-    *MAX_S.get_or_init(|| {
-        let ms = std::env::var("XH_GPU_FRAMEGEN_MAX_LATENCY_MS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(20.0)
-            .clamp(4.0, 64.0);
-        ms / 1000.0
+/// Optional upper bound on the delay to the real frame. By default use the
+/// measured native interval, including at low native frame rates.
+fn max_pace_budget() -> Option<Duration> {
+    static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let ms: f32 = std::env::var("XH_GPU_FRAMEGEN_MAX_LATENCY_MS").ok()?.trim().parse().ok()?;
+        ms.is_finite().then(|| Duration::from_secs_f32(ms.clamp(4.0, 64.0) / 1000.0))
     })
 }
 
+fn pace_step(native: Duration, remaining: u32, limit: Option<Duration>) -> Duration {
+    // The first generated frame is already on its way to the display.
+    let step = native / (remaining + 1);
+    limit.map_or(step, |budget| step.min(budget / remaining))
+}
+
 /// `XH_GPU_FRAMEGEN_PACE` (default `true`; `0` or `off` presents `F_N` immediately after `F_{N-0.5}`).
-fn pace_enabled() -> bool {
+pub(super) fn pace_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("XH_GPU_FRAMEGEN_PACE")
@@ -286,12 +287,13 @@ pub(crate) fn is_discontinuity(prev_up: &Upscale, curr_up: &Upscale, measured_dt
     {
         return true;
     }
-    if measured_dt_s.is_finite() && measured_dt_s > 0.35 {
+    if measured_dt_s.is_finite() && measured_dt_s > MAX_CONTIGUOUS_INTERVAL_S {
         return true;
     }
     false
 }
 
+const MAX_CONTIGUOUS_INTERVAL_S: f32 = 0.35;
 const STAGED_RING: usize = 3;
 
 struct State {
@@ -645,6 +647,7 @@ pub(crate) fn finish_scene_and_interpolate(
     host: &Host,
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
     (scene_w, scene_h): (u32, u32),
+    can_interpolate: bool,
 ) -> Option<SceneResult> {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
@@ -652,8 +655,8 @@ pub(crate) fn finish_scene_and_interpolate(
         .last_present_at
         .replace(now)
         .map_or(state.ema_dt_s, |prev| now.duration_since(prev).as_secs_f32());
-    if measured_dt_s.is_finite() && measured_dt_s > 0.002 && measured_dt_s < 1.0 {
-        state.ema_dt_s = (0.8 * state.ema_dt_s + 0.2 * measured_dt_s).clamp(0.008, 0.25);
+    if measured_dt_s.is_finite() && measured_dt_s > 0.002 && measured_dt_s <= MAX_CONTIGUOUS_INTERVAL_S {
+        state.ema_dt_s = (0.8 * state.ema_dt_s + 0.2 * measured_dt_s).clamp(0.002, MAX_CONTIGUOUS_INTERVAL_S);
     }
     let ema_dt_s = state.ema_dt_s;
 
@@ -690,7 +693,7 @@ pub(crate) fn finish_scene_and_interpolate(
             && state.depth_ring[cap.slot].is_some()
             && state.motion_ring[cap.slot].is_some();
 
-        let interpolated = if prev_valid {
+        let interpolated = if can_interpolate && prev_valid {
             let ps = prev_slot.unwrap();
             let prev_tex = state.color_pair[prev_idx].as_ref().unwrap().tex.clone();
             let depth_a = state.depth_ring[ps].as_ref().unwrap().tex.clone();
@@ -827,7 +830,7 @@ pub(crate) fn finish_scene_and_interpolate(
 
     // `_MFXFrameInterpolatorEffect` warms its internal 3-frame optical-flow history on calls 1..=3
     // (copying `curr_scene` to `outputTexture`) and generates true midpoint frames from call 4 on.
-    let interpolated = (state.encoded_since_reset >= 4).then_some((vec![interp_tex], ema_dt_s));
+    let interpolated = (can_interpolate && state.encoded_since_reset >= 4).then_some((vec![interp_tex], ema_dt_s));
     Some(SceneResult { curr_scene, interpolated })
 }
 
@@ -901,7 +904,7 @@ pub(crate) fn acquire_staged_batch(host: &Host, (dw, dh): (u32, u32), count: usi
 
 /// Resets Frame Gen history when leaving the normal lit present path (e.g. wireframe mode).
 pub(crate) fn reset_history() {
-    flush_pending_paced();
+    begin_native_present();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     state.pending_captures.clear();
     state.prev_capture_slot = None;
@@ -915,20 +918,22 @@ pub(crate) fn reset_history() {
 // ============================================================================
 
 struct CmdHandle(Retained<ProtocolObject<dyn MTLCommandBuffer>>);
-// SAFETY: only `status` and `waitUntilCompleted` are called from `xh-fg-pacer`.
+// SAFETY: the producer is committed before handoff. The worker waits and uses its thread-safe queue.
 unsafe impl Send for CmdHandle {}
 
 struct PacedItem {
     layer: Shared<CAMetalLayer>,
     render_cmd: CmdHandle,
     staged: Texture,
-    due_at: Instant,
+    ready_at: Arc<OnceLock<Instant>>,
+    offset: Duration,
+    step: Duration,
     is_real: bool,
 }
 
 struct PacerState {
     pending: VecDeque<PacedItem>,
-    flush_now: bool,
+    generation: u64,
     presenting: bool,
     closing: bool,
 }
@@ -939,197 +944,153 @@ struct Pacer {
     done_cv: Condvar,
 }
 
-static PACER: OnceLock<std::sync::Arc<Pacer>> = OnceLock::new();
+static PACER: OnceLock<Option<Arc<Pacer>>> = OnceLock::new();
 
-fn cmd_done(cmd: &ProtocolObject<dyn MTLCommandBuffer>) -> bool {
-    matches!(cmd.status(), MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
-}
-
-fn ensure_pacer(host: &Host) -> Option<&'static std::sync::Arc<Pacer>> {
-    if let Some(p) = PACER.get() {
-        return Some(p);
-    }
-    let queue = Shared(host.device.newCommandQueue()?);
-    let mut spawned = false;
-    let pacer = PACER.get_or_init(|| {
-        spawned = true;
-        std::sync::Arc::new(Pacer {
+fn ensure_pacer() -> Option<&'static Arc<Pacer>> {
+    PACER.get_or_init(|| {
+        let pacer = Arc::new(Pacer {
             state: Mutex::new(PacerState {
                 pending: VecDeque::new(),
-                flush_now: false,
+                generation: 0,
                 presenting: false,
                 closing: false,
             }),
             wake_cv: Condvar::new(),
             done_cv: Condvar::new(),
-        })
-    });
-    if spawned {
-        let pacer_for_thread = std::sync::Arc::clone(pacer);
-        let _ = std::thread::Builder::new().name("xh-fg-pacer".to_owned()).spawn(move || {
-            pacer_loop(pacer_for_thread, queue);
         });
-    }
-    Some(pacer)
+        let worker = pacer.clone();
+        match std::thread::Builder::new().name("xh-fg-pacer".into()).spawn(move || pacer_loop(worker)) {
+            Ok(_) => Some(pacer),
+            Err(err) => {
+                tracing::warn!(%err, "frame pacer unavailable; presenting native frames");
+                None
+            }
+        }
+    }).as_ref()
 }
 
-fn pacer_loop(pacer: std::sync::Arc<Pacer>, queue: Shared<ProtocolObject<dyn MTLCommandQueue>>) {
-
+fn pacer_loop(pacer: Arc<Pacer>) {
     loop {
-        let item = {
+        let (item, generation) = {
             let mut st = pacer.state.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if st.closing {
-                    st.pending.clear();
-                    st.presenting = false;
-                    pacer.done_cv.notify_all();
-                    return;
-                }
-                if let Some(front) = st.pending.front() {
-                    let now = Instant::now();
-                    if st.flush_now || now >= front.due_at {
-                        let taken = st.pending.pop_front().unwrap();
-                        if st.pending.is_empty() {
-                            st.flush_now = false;
-                        }
-                        // Drop stale synthetic frames if >6ms late OR if a newer queued frame
-                        // (especially the real frame F_N) is already due right now.
-                        let next_already_due = st.pending.front().is_some_and(|n| now >= n.due_at);
-                        if !taken.is_real
-                            && (next_already_due
-                                || now.saturating_duration_since(taken.due_at) > Duration::from_millis(6))
-                        {
-                            continue;
-                        }
-                        st.presenting = true;
-                        break taken;
-                    }
-                    let wait = front.due_at.saturating_duration_since(now);
-                    let (guard, _) = pacer.wake_cv.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner());
-                    st = guard;
-                } else {
-                    st = pacer.wake_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                }
+            while st.pending.is_empty() && !st.closing {
+                st = pacer.wake_cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
+            if st.closing { return; }
+            st.presenting = true;
+            (st.pending.pop_front().unwrap(), st.generation)
         };
 
-        autoreleasepool(|_| {
-            // Wait only for the producer command buffer (`render_cmd`) that wrote `item.staged`.
-            // Do NOT CPU-wait on the previous blit command buffer: Metal serializes blits on
-            // `queue` automatically, so skipping `prev_blit_cmd.waitUntilCompleted()` removes
-            // 2-5 ms of needless pacer stall per frame.
-            if !cmd_done(&item.render_cmd.0) {
-                item.render_cmd.0.waitUntilCompleted();
-            }
-            if !super::is_closing()
-                && item.render_cmd.0.status() == MTLCommandBufferStatus::Completed
-                && let Some(drawable) = item.layer.nextDrawable()
-            {
-                let dst = drawable.texture();
-                let (w, h) = (item.staged.0.width(), item.staged.0.height());
-                if dst.width() == w
-                    && dst.height() == h
-                    && let Some(cmd) = queue.0.commandBuffer()
-                {
-                    cmd.setLabel(Some(&NSString::from_str(if item.is_real {
-                        "XH_GPU_FRAMEGEN: paced real frame"
-                    } else {
-                        "XH_GPU_FRAMEGEN: paced generated frame"
-                    })));
-                    if let Some(blit) = cmd.blitCommandEncoder() {
-                        // SAFETY: identical `BGRA8Unorm` dimensions checked right above.
-                        unsafe {
-                            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                                &*item.staged.0,
-                                0,
-                                0,
-                                MTLOrigin { x: 0, y: 0, z: 0 },
-                                MTLSize { width: w, height: h, depth: 1 },
-                                &dst,
-                                0,
-                                0,
-                                MTLOrigin { x: 0, y: 0, z: 0 },
-                            );
-                        }
-                        blit.endEncoding();
-                        cmd.presentDrawable(ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable));
-                        cmd.commit();
-                        add(&C.presented, 1);
-                    }
-                }
-            }
-        });
-
+        autoreleasepool(|_| present_paced_item(&pacer, &item, generation));
         let mut st = pacer.state.lock().unwrap_or_else(|e| e.into_inner());
         st.presenting = false;
-        if st.pending.is_empty() {
-            pacer.done_cv.notify_all();
-        }
+        pacer.done_cv.notify_all();
     }
 }
 
-/// Schedules `staged_frames` (any remaining generated frames + the final real frame `F_N`)
-/// evenly across the remainder of `ema_dt_s`, capped by `max_pace_budget_s()` (default 20 ms)
-/// so increasing MVFG factor never inflates input-to-photon latency.
+fn pacing_anchor(now: Instant, media_now_s: f64, gpu_end_s: f64) -> Instant {
+    // Metal completion timestamps and Core Animation use the mach host clock.
+    // A delayed worker must not start the batch's interval all over again.
+    if gpu_end_s > 0.0 && let Ok(age) = Duration::try_from_secs_f64(media_now_s - gpu_end_s) {
+        return now.checked_sub(age).unwrap_or(now);
+    }
+    now
+}
+
+fn missed_slot(now: Instant, due: Instant, step: Duration, is_real: bool) -> bool {
+    !is_real && !step.is_zero() && now >= due + step
+}
+
+fn present_paced_item(pacer: &Pacer, item: &PacedItem, generation: u64) {
+    let producer = &item.render_cmd.0;
+    producer.waitUntilCompleted();
+    if producer.status() != MTLCommandBufferStatus::Completed { return; }
+    let due = *item.ready_at.get_or_init(|| {
+        pacing_anchor(Instant::now(), CACurrentMediaTime(), producer.GPUEndTime())
+    }) + item.offset;
+    let expired = || missed_slot(Instant::now(), due, item.step, item.is_real);
+    {
+        let mut st = pacer.state.lock().unwrap_or_else(|e| e.into_inner());
+        while generation == st.generation && !st.closing {
+            let now = Instant::now();
+            if now >= due { break; }
+            (st, _) = pacer.wake_cv.wait_timeout(st, due - now).unwrap_or_else(|e| e.into_inner());
+        }
+        if generation != st.generation || st.closing || expired() { return; }
+    }
+    if super::is_closing() { return; }
+    let Some(drawable) = item.layer.nextDrawable() else { return };
+    let dst = drawable.texture();
+    let (w, h) = (item.staged.width(), item.staged.height());
+    if dst.width() != w || dst.height() != h { return; }
+    // Use the producer queue so a committed read of a staging texture is
+    // ordered before the render thread reuses that slot in a later frame.
+    let Some(cmd) = producer.commandQueue().commandBuffer() else { return };
+    let Some(blit) = cmd.blitCommandEncoder() else { return };
+    cmd.setLabel(Some(&NSString::from_str(if item.is_real { "paced real frame" } else { "paced generated frame" })));
+    let origin = MTLOrigin { x: 0, y: 0, z: 0 };
+    unsafe {
+        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+            &item.staged, 0, 0, origin, MTLSize { width: w, height: h, depth: 1 }, &dst, 0, 0, origin,
+        );
+    }
+    blit.endEncoding();
+    // Drawable acquisition can block. Recheck immediately before submission
+    // so a missed midpoint cannot appear after the next real frame.
+    let st = pacer.state.lock().unwrap_or_else(|e| e.into_inner());
+    if generation != st.generation || st.closing || expired() { return; }
+    cmd.presentDrawable(ProtocolObject::<dyn MTLDrawable>::from_ref(&*drawable));
+    cmd.commit();
+    add(&C.presented, 1);
+    if !item.is_real { add(&C.interpolated, 1); }
+}
+
 pub(crate) fn schedule_paced_batch(
-    host: &Host,
     layer: Shared<CAMetalLayer>,
     render_cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     staged_frames: Vec<Texture>,
     ema_dt_s: f32,
 ) {
-    if staged_frames.is_empty() {
-        return;
-    }
-    let Some(pacer) = ensure_pacer(host) else { return };
-    let total_budget_s = (ema_dt_s * 0.45).min(max_pace_budget_s());
-    let step_s = (total_budget_s / (staged_frames.len() as f32)).clamp(0.001, 0.012);
-    let now = Instant::now();
-    let pace = pace_enabled();
-    let last_idx = staged_frames.len() - 1;
-
+    let Some(pacer) = ensure_pacer() else { return };
+    let n = staged_frames.len();
+    if n == 0 { return; }
+    let step = if pace_enabled() {
+        pace_step(Duration::from_secs_f32(ema_dt_s), n as u32, max_pace_budget())
+    } else {
+        Duration::ZERO
+    };
+    let ready_at = Arc::new(OnceLock::new());
     let mut st = pacer.state.lock().unwrap_or_else(|e| e.into_inner());
-    if st.closing {
-        return;
-    }
-    st.pending.clear();
+    if st.closing { return; }
     for (i, staged) in staged_frames.into_iter().enumerate() {
-        let delay = if pace {
-            Duration::from_secs_f32(step_s * (i + 1) as f32)
-        } else {
-            Duration::ZERO
-        };
         st.pending.push_back(PacedItem {
             layer: layer.clone(),
             render_cmd: CmdHandle(render_cmd.clone()),
             staged,
-            due_at: now + delay,
-            is_real: i == last_idx,
+            ready_at: ready_at.clone(),
+            offset: step * (i as u32 + 1),
+            step,
+            is_real: i + 1 == n,
         });
     }
-    st.flush_now = !pace;
     pacer.wake_cv.notify_one();
 }
 
-/// Drops any unpresented stale frames from `F_{N-1}` as soon as `F_N` is ready to present,
-/// waiting only if `xh-fg-pacer` is mid-blit (~0.2 ms). Never forces a stale `F_{N-1}`
-/// drawable acquisition ahead of the newer `F_N`, cutting input-to-photon latency.
-pub(crate) fn flush_pending_paced() {
-    let Some(pacer) = PACER.get() else { return };
+/// Supersede old work without waiting for GPU completion or a drawable.
+/// When the previous batch overran, give this drawable to the new real frame.
+pub(crate) fn begin_native_present() -> bool {
+    let Some(pacer) = ensure_pacer() else { return false };
     let mut st = pacer.state.lock().unwrap_or_else(|e| e.into_inner());
-    if st.pending.is_empty() && !st.presenting {
-        return;
-    }
+    let ready = !st.closing && !st.presenting && st.pending.is_empty();
+    st.generation = st.generation.wrapping_add(1);
     st.pending.clear();
-    st.flush_now = false;
-    while st.presenting && !st.closing {
-        st = pacer.done_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-    }
+    pacer.wake_cv.notify_one();
+    ready
 }
 
 /// Stops `xh-fg-pacer` and releases cached GPU textures on shutdown (`present::wait_idle`).
 pub(crate) fn wait_idle() {
-    if let Some(pacer) = PACER.get() {
+    if let Some(Some(pacer)) = PACER.get() {
         let mut st = pacer.state.lock().unwrap_or_else(|e| e.into_inner());
         st.closing = true;
         st.pending.clear();
@@ -1158,6 +1119,37 @@ pub(crate) fn wait_idle() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pacing_divides_a_native_frame_interval_into_display_slots() {
+        // 10 native FPS with 2x FG; 8 native FPS with 5x FG.
+        assert_eq!(pace_step(Duration::from_millis(100), 1, None), Duration::from_millis(50));
+        assert_eq!(pace_step(Duration::from_millis(125), 4, None), Duration::from_millis(25));
+        // 3x, 4x and 6x modes also leave one slot before the next batch.
+        for factor in 2..=6 {
+            let period = Duration::from_millis(12 * u64::from(factor));
+            assert_eq!(pace_step(period, factor - 1, None), Duration::from_millis(12));
+        }
+    }
+
+    #[test]
+    fn late_worker_drops_elapsed_generated_slots_and_keeps_the_real_frame() {
+        let now = Instant::now();
+        let step = Duration::from_millis(25);
+        let anchor = pacing_anchor(now, 10.125, 10.0);
+        assert_eq!(now.duration_since(anchor), Duration::from_millis(125));
+        assert!(missed_slot(now, anchor + step, step, false));
+        assert!(!missed_slot(now, now, step, false));
+        assert!(!missed_slot(now, anchor + step, step, true));
+        assert_eq!(pacing_anchor(now, 10.125, 0.0), now);
+    }
+
+    #[test]
+    fn explicit_latency_limit_caps_only_the_delay_to_the_real_frame() {
+        let limit = Some(Duration::from_millis(20));
+        assert_eq!(pace_step(Duration::from_millis(100), 4, limit), Duration::from_millis(5));
+        assert_eq!(pace_step(Duration::from_millis(16), 1, limit), Duration::from_millis(8));
+    }
 
     #[test]
     fn discontinuity_detects_reset_fov_snap_and_long_stalls() {
@@ -1457,7 +1449,7 @@ mod tests {
             upload(&make_scene_bgra(bx_out), out_w * 4, &target, MTLBlitOption::None);
 
             let cmd_fg = host.queue.commandBuffer().unwrap();
-            let res = finish_scene_and_interpolate(host, &cmd_fg, (out_w as u32, out_h as u32)).unwrap();
+            let res = finish_scene_and_interpolate(host, &cmd_fg, (out_w as u32, out_h as u32), true).unwrap();
             cmd_fg.commit();
             cmd_fg.waitUntilCompleted();
             assert_eq!(cmd_fg.status(), MTLCommandBufferStatus::Completed);

@@ -135,6 +135,40 @@ enum DisplayInfo {
         return v
     }
 
+    enum MetalFXProfile: String, CaseIterable {
+        case custom, ultraQuality, quality, balanced, performance, ultraPerformance
+
+        static let key = "CAPRI_METALFX_PROFILE"
+
+        var label: String {
+            switch self {
+            case .custom: return "Custom"
+            case .ultraQuality: return "Ultra Quality"
+            case .quality: return "Quality"
+            case .balanced: return "Balanced"
+            case .performance: return "Performance"
+            case .ultraPerformance: return "Ultra Performance"
+            }
+        }
+
+        /// Input size as a fraction of output in each dimension.
+        var scale: Double? {
+            switch self {
+            case .custom: return nil
+            case .ultraQuality: return 1 / 1.3
+            case .quality: return 1 / 1.5
+            case .balanced: return 1 / 1.7
+            case .performance: return 1 / 2.0
+            case .ultraPerformance: return 1 / 3.0
+            }
+        }
+
+        static func active(in values: [String: String]) -> MetalFXProfile {
+            guard (values["XH_GPU_UPSCALER"] ?? "metalfx") == "metalfx" else { return .custom }
+            return MetalFXProfile(rawValue: values[key] ?? "") ?? .custom
+        }
+    }
+
     /// Largest Series S internal size exercised successfully by play_presets.sh.
     /// Keep the output resolution when the upscaler can bridge the difference.
     struct RenderPlan {
@@ -163,7 +197,20 @@ enum DisplayInfo {
         renderPlan(output: outputSize(values["XH_TITLE_OUTPUT"] ?? ""),
                    console: values["XH_CONSOLE_MODE"] ?? "0x60",
                    native: isNative(values["XH_GPU_UPSCALER"] ?? ""),
-                   requestedScale: renderScale(values["XH_TITLE_RENDER_SCALE"] ?? ""))
+                   requestedScale: MetalFXProfile.active(in: values).scale ?? renderScale(values["XH_TITLE_RENDER_SCALE"] ?? ""))
+    }
+
+    /// Resolve launcher profiles into the numeric values the native runtime accepts.
+    static func applyRenderPlan(to env: inout [String: String]) {
+        let plan = renderPlan(env)
+        let selected = MetalFXProfile.active(in: env)
+        env.removeValue(forKey: MetalFXProfile.key)
+        if plan.output != outputSize(env["XH_TITLE_OUTPUT"] ?? "") {
+            env["XH_TITLE_OUTPUT"] = "\(plan.output.width)x\(plan.output.height)"
+        }
+        if selected != .custom || plan.scale != renderScale(env["XH_TITLE_RENDER_SCALE"] ?? "") {
+            env["XH_TITLE_RENDER_SCALE"] = String(plan.scale)
+        }
     }
 
     /// The size the game renders at inside, for an output and a scale.

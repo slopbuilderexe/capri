@@ -543,6 +543,8 @@ pub struct Translator {
     converter_path: PathBuf,
     /// Hash of everything but the container, stage and root signature.
     base_key: blake3::Hash,
+    /// Converter used when the direct emitter refuses a shader. Native AIR/MSL hits stay portable.
+    fallback_identity: Option<blake3::Hash>,
     /// The same with the other build of the converter ([`converter::OTHER_DYLIB`]) in place of
     /// this one: where to look for a conversion before making one.
     other_key: Option<blake3::Hash>,
@@ -631,13 +633,19 @@ impl Translator {
         let identity = if direct { direct_identity(&msl::compiler_identity()) } else { converter_identity(&converter_path) };
         let base_key = base(identity);
         let carry_keys = if direct && cache.is_some() { msl::carry_identities().iter().map(|old| base(direct_identity(old))).collect() } else { Vec::new() };
-        // (`XH_SHADER_OTHER_CACHE=0`: only this converter's own conversions are used.)
+        let fallback_identity = if direct && cache.is_some() {
+            let path = converter::dylib_path();
+            path.is_file().then(|| converter_identity(&path))
+        } else {
+            None
+        };
+        // Cross-version reuse is explicitly opt-in. An upgrade should exercise the selected converter.
         let other_key = converter::OTHER_DYLIB
             .map(Path::new)
             .filter(|_| !direct)
-            .filter(|p| p.is_file() && *p != converter_path && std::env::var("XH_SHADER_OTHER_CACHE").map_or(true, |v| v != "0"))
+            .filter(|p| p.is_file() && *p != converter_path && std::env::var("XH_SHADER_OTHER_CACHE").as_deref() == Ok("1"))
             .map(|p| base(file_identity(p)));
-        Ok(Translator { options, cache, converter, converter_path, base_key, other_key, carry_keys })
+        Ok(Translator { options, cache, converter, converter_path, base_key, fallback_identity, other_key, carry_keys })
     }
 
     pub fn options(&self) -> &Options {
@@ -809,8 +817,14 @@ impl Translator {
             }
         };
         let key = derive(self.key(&self.base_key, container, stage, root_signature));
+        let fallback_key = self.fallback_identity.map(|identity| {
+            blake3::keyed_hash(identity.as_bytes(), key.as_bytes())
+        });
+        // Older direct keys can contain a converter fallback, including a cached
+        // refusal. Only direct successes are independent of the converter version.
+        let reusable = |entry: &cache::Entry| fallback_key.is_none() || entry.is_direct_success();
         if let Some(dir) = &self.cache {
-            match cache::load(dir, &key) {
+            match cache::load(dir, &key).filter(&reusable) {
                 Some(cache::Entry::Converted(stored)) => {
                     // (an entry that no longer reads as a shader is converted again)
                     if let Ok(shader) = assemble(*stored, true) {
@@ -819,6 +833,15 @@ impl Translator {
                 }
                 Some(cache::Entry::Failed(e)) => return Err(Error::Convert(e)),
                 None => {}
+            }
+            if let Some(fallback) = &fallback_key {
+                match cache::load(dir, fallback) {
+                    Some(cache::Entry::Converted(stored)) => {
+                        if let Ok(shader) = assemble(*stored, true) { return Ok(shader); }
+                    }
+                    Some(cache::Entry::Failed(e)) => return Err(Error::Convert(e)),
+                    None => {}
+                }
             }
             // (What the other build of the converter made of the same shader: drawn with as
             // it is, so a host that has just changed converters starts warm.)
@@ -832,7 +855,7 @@ impl Translator {
             // so the next lookup finds it at once.)
             for old in &self.carry_keys {
                 let old_key = derive(self.key(old, container, stage, root_signature));
-                match cache::load(dir, &old_key) {
+                match cache::load(dir, &old_key).filter(&reusable) {
                     Some(cache::Entry::Converted(stored)) => {
                         if let Ok(shader) = assemble(*stored, true) {
                             if cache::carry(dir, &old_key, &key) {
@@ -869,7 +892,7 @@ impl Translator {
                 Err(e) => e,
             };
             // Refused by the direct chain: through the converter instead where it is there
-            // (the two bind alike), kept under the direct chain's key and counted.
+            // (the two bind alike), cached for this converter build and counted.
             if self.converter.is_none() || matches!(refused, Error::StageMismatch { .. }) {
                 if let (Some(dir), Error::Convert(e)) = (&self.cache, &refused) {
                     let _ = cache::store(dir, &key, &cache::Entry::Failed(e.clone()));
@@ -921,7 +944,7 @@ impl Translator {
             Err(e) => cache::Entry::Failed(e),
         };
         if let Some(dir) = &self.cache
-            && let Err(e) = cache::store(dir, &key, &entry)
+            && let Err(e) = cache::store(dir, fallback_key.as_ref().unwrap_or(&key), &entry)
         {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| eprintln!("[xhost] shader-metal: cache at {} is not written: {e}", dir.display()));

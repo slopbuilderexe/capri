@@ -86,11 +86,19 @@ pub(crate) mod heaplayout;
 pub(crate) mod heaps;
 pub(crate) mod lit;
 pub(crate) mod framegen;
+
+/// The display pacer supplies the visual cadence while simulation uses wall time.
+pub fn frame_pacing_enabled() -> bool {
+    framegen::on() && framegen::pace_enabled()
+}
+
 pub(crate) mod mvfg;
 pub(crate) mod metalfx;
 pub mod ffx;
 pub(crate) mod indirect;
 pub(crate) mod passdesc;
+pub(crate) mod catalog;
+pub use catalog::prepare_discovered;
 pub(crate) mod pipeline;
 pub(crate) mod plane;
 pub(crate) mod present;

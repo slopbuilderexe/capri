@@ -967,8 +967,25 @@ fn emit_program(
     // Linked to a pixel program (`lower::with_mesh_link`): plain outputs it
     // does not read are not declared; their exports then store nothing.
     if native.stage == HwStage::Ms {
-        outputs.retain(|e| e.kind != 0 || lower::mesh_link_keeps(&e.name, e.index));
-        prims.retain(|e| e.kind != 0 || lower::mesh_link_keeps(&e.name, e.index));
+        let retain_linked = |sig: &mut Vec<container::SigElement>| {
+            if sig.iter().all(|e| e.kind != 0 || lower::mesh_link_keeps(&e.name, e.index)) {
+                return;
+            }
+            // AIR names mixed rows by semantic. Preserve their declared shape
+            // when a linked fragment reads only one member of such a row.
+            let mut mixed_live = std::collections::BTreeSet::new();
+            if msl::capturing().is_some_and(|cfg| cfg.air) {
+                for e in sig.iter().filter(|e| e.kind == 0 && e.row.is_some() && lower::mesh_link_keeps(&e.name, e.index)) {
+                    if sig.iter().any(|other| other.kind == 0 && other.row == e.row &&
+                        (other.half != e.half || (other.comp == 9) != (e.comp == 9))) {
+                        mixed_live.insert(e.row);
+                    }
+                }
+            }
+            sig.retain(|e| e.kind != 0 || mixed_live.contains(&e.row) || lower::mesh_link_keeps(&e.name, e.index));
+        };
+        retain_linked(&mut outputs);
+        retain_linked(&mut prims);
     }
     // A mesh group's id arrives multiplied by max(threads, vertices,
     // primitives) (the code divides by that); the thread count is in PSV0

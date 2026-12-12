@@ -29,6 +29,12 @@ pub(crate) enum Entry {
     Failed(ConvertError),
 }
 
+impl Entry {
+    pub(crate) fn is_direct_success(&self) -> bool {
+        matches!(self, Self::Converted(stored) if stored.dxil_len == 0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Stored {
     pub stage: Stage,
@@ -345,6 +351,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Entry> {
             };
             let metallib = r.bytes()?.to_vec();
             let entry_point = r.string()?;
+            if entry_point.is_empty() { return None; } // Older converters could cache an empty library as a success.
             let reflection_json = r.string()?;
             let needs_function_constants = r.u8()? != 0;
             let root_signature = r.bytes()?.to_vec();
@@ -458,6 +465,24 @@ mod tests {
             translate_micros: 1500,
             convert_micros: 20_000,
         }
+    }
+
+    #[test]
+    fn a_cached_conversion_without_a_function_is_rebuilt() {
+        let mut output = stored();
+        output.entry_point.clear();
+        assert!(decode(&encode(&Entry::Converted(Box::new(output)))).is_none());
+    }
+
+    #[test]
+    fn converter_upgrades_only_reuse_direct_successes_from_legacy_keys() {
+        let mut output = stored();
+        output.dxil_len = 64;
+        assert!(!Entry::Converted(Box::new(output.clone())).is_direct_success());
+        output.dxil_len = 0;
+        assert!(Entry::Converted(Box::new(output)).is_direct_success());
+        let error = ConvertError { step: "compile", code: 6, payload: String::new() };
+        assert!(!Entry::Failed(error).is_direct_success());
     }
 
     #[test]

@@ -756,7 +756,7 @@ pub(crate) fn frame() -> bool {
                 super::heaps::evict_textures_under_pressure(host, n as u32, f);
             }
             super::textures::trim_empty_heaps(n, pressure);
-            super::detile::trim_idle_scratch(n);
+            super::detile::trim_idle_scratch(n, pressure);
             super::shader::trim_idle_libraries(n as u32);
         }
     }

@@ -35,7 +35,7 @@ struct Args {
     // view's end read 0 and its stores there are dropped; so here.
     uint b16, b32, b362, b31, f31, b33, b13, b347;
     uint n340, b351, b17, b10, n355, n356, nheap, stencil_in_x;
-    uint b18, pad0, pad1, pad2;
+    uint b18, has_leak_scene, pad1, pad2;
 };
 
 // The converter's descriptor heap entry (24 bytes, `heaps::Mirror::buffer`): a buffer's GPU
@@ -917,7 +917,7 @@ kernel void cs_rt_distant_shadow_trace32_tiled(
         svsP = sf.svs;
 #ifdef LEAK_PLUG
         // LP (0x7c8-0x1540), per thread, before traversals 1 and 2 and whatever they find.
-        if (leak_plug_condition(st, mat, lp_bit29)) {
+        if (a.has_leak_scene && leak_plug_condition(st, mat, lp_bit29)) {
             sc[16] += 1u;
             bool occ = leak_plug_trace(t357, sf.P, sf.N2, sf.flipped, sf.b8, sf.avs, ch.x, ch.y, L);
             vis = occ ? 0.0f : 1.0f;                             // v12 @0x1530

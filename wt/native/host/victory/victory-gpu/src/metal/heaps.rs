@@ -1646,7 +1646,7 @@ pub(crate) static VIEWS_OF_ANOTHER_FORMAT: AtomicU64 = AtomicU64::new(0);
 
 /// Which block-compressed family a format is of (0: none). A view of one family over a
 /// texture of another is one Metal aborts on.
-fn block_family(format: MTLPixelFormat) -> u8 {
+pub(super) fn block_family(format: MTLPixelFormat) -> u8 {
     match format {
         MTLPixelFormat::BC1_RGBA | MTLPixelFormat::BC1_RGBA_sRGB => 1,
         MTLPixelFormat::BC2_RGBA | MTLPixelFormat::BC2_RGBA_sRGB => 2,
@@ -3669,7 +3669,7 @@ impl Mirror {
                         if !self.ids || !super::direct::picking_live() || super::direct::id_eager_live(index) || texture.stale() || texture.written_piecewise() {
                             texture.prepare_for_sampling();
                         }
-                        if *writes {
+                        if *writes && from_table {
                             texture.host_wrote();
                             super::texback::note(texture);
                         }
@@ -3787,10 +3787,13 @@ impl Mirror {
                 if from_table {
                     texture.touch_use(at.1);
                 }
-                if writes {
+                // Mirroring a writable descriptor may precede its first bind by
+                // many frames. Only a binding may claim or copy back its pixels.
+                if writes && from_table {
+                    texture.prepare_for_sampling();
                     texture.host_wrote();
                     super::texback::note(&texture);
-                } else if textures::by_use() {
+                } else if !writes && textures::by_use() {
                     texture.fill_before_shown();
                 }
                 if residency_set() && self.owns_textures() {
@@ -4122,10 +4125,6 @@ impl Mirror {
                 }
                 // Mirroring a descriptor preserves its lifetime but is not a draw.
                 texture.touch_activity(super::stats::C.frames.load(Relaxed) as u32);
-                if *writes {
-                    texture.host_wrote();
-                    super::texback::note(texture);
-                }
                 let clamp = Clamp { base: clamp.base, first: clamp.first, resident: std::sync::atomic::AtomicU32::new(clamp.resident.load(Relaxed)) };
                 Kept::Texture { texture: texture.clone(), view: view.clone(), writes: *writes, clamp }
             }
@@ -7010,6 +7009,35 @@ mod tests {
         // Cached view returns same object on second lookup.
         let sw_view2 = texture_view(&tex, Some(&sw_desc)).expect("cached swizzled view");
         assert_eq!(objc2::rc::Retained::as_ptr(&sw_view.view.0), objc2::rc::Retained::as_ptr(&sw_view2.view.0));
+    }
+
+    #[test]
+    fn mirroring_a_writable_descriptor_preserves_guest_texture_contents_until_bind() {
+        let Some(host) = crate::metal::test_host() else { return };
+        let desc = described(0, 16, 16);
+        let bytes = vec![0x55; crate::resource::texture_layout(&desc).unwrap().size as usize];
+        let resource = crate::resource::test_texture_at(desc, bytes.as_ptr() as usize);
+        let texture = textures::of(host, resource).unwrap();
+        let heap = crate::descriptor::test_heap(4, false);
+        let start = crate::descriptor::heap(heap).start;
+        let mirror = of(host, heap as usize).unwrap();
+        let null = std::ptr::null_mut();
+        crate::descriptor::create_uav(null, resource, null, std::ptr::null(), start);
+        let mut views = Views::default();
+        {
+            let mut slots = mirror.lock_slots();
+            for _ in 0..2 {
+                assert!(matches!(mirror.sync_slot(&mut slots, host, &mut views, (1, 1), 0, true), Some(Use::Texture(_, true))));
+                assert!(!texture.is_host_written());
+            }
+            assert!(mirror.copy_made(&mut slots, 0, 1, mirror.key(0)));
+            assert!(!texture.is_host_written());
+        }
+        assert!(matches!(mirror.sync(host, &mut views, (1, 1), 0, true), Some(Use::Texture(_, true))));
+        assert!(texture.is_host_written());
+        views.finish();
+        released(heap as usize);
+        textures::released(resource as usize);
     }
 
     #[test]

@@ -7,3 +7,13 @@
 /Capri.app/
 /Capri.app.zip
 /tools/Metal-Benchmark-Results.txt
+
+# Local launcher test and recorded gameplay diagnostics
+/Launcher/Tests/CapriLauncherTests/MacHardwareProfileTests.swift
+/analysis/host/user_run.log
+/analysis/host/launcher_runs/
+/collected_runs/
+
+# Dated Capri run bundles copied or extracted at the repository root
+/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]_*-*_*.zip
+/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]_*-*_*/

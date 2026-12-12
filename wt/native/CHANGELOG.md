@@ -8,11 +8,34 @@ exact revision and known limitations.
 
 ### Fixed
 
+- Keep descriptor copies and background scans from claiming material textures as GPU-written. Track streamed Metal texture heaps and fence block-compressed texture copies before subsequent encoders sample baked materials.
+
+- Shader conversion fallbacks now use cache entries specific to the converter build, preserving native AIR shader hits across converter upgrades. Capri can package the macOS Metal Shader Converter from the mounted GPTK 4.0 beta 4 image and resolves the declared entry point of single-stage DXIL shaders.
+
+- Pipeline preparation now builds the native Metal kernels used for supported 64-lane compute shaders. The AIR compiler preserves vertex-to-fragment bindings when a fragment reads only the integer portion of a mixed register. Rejected render variants now report the underlying error.
+
+- Frame generation now spaces presentations from GPU completion using the native frame interval. With the frame pacer on, game time follows the monotonic clock and delayed generated frames yield to new native frames.
+
+- Read material stencil flags from the bound texture view in checkerboard and distant ray-traced shadows.
+- Continue tracing and reconstructing distant shadows from the near and far scenes when the optional light-leak scene has yet to build.
+
+- Refresh cached material views when a GPU bake replaces their texture. Pending mip changes now preserve the baked clothing and skin textures.
+
+- Shift with movement now sends a left-stick click through the keyboard gamepad. The launcher also supports held-stick and A-button layouts.
+- Integer color clears now saturate to the attachment's channel range, including positive infinity in unsigned depth-of-field targets.
+
 - Fresh FEXCore builds use the bundled fmt and xxHash archives expected by Cargo and no longer require an M4-specific compiler target.
 
 - The in-game phone's depth remap can now run when its bound input resolves to a separate scene texture. The renderer preserves depth for missing or placeholder inputs and logs changes in that decision.
 
 ### Changed
+
+- Reuse completed Metal texture fingerprint buffers (up to 256 KiB idle) and stop searching texture heaps at the first exact fit during streaming. Idle texture upload scratch buffers are released earlier under memory pressure, including the final warm buffer at critical pressure.
+
+- Play now reuses successful per-pipeline preparations across launches. New descriptions, changed render-pass variants and previous failures are queued. A manual full pass refreshes the history.
+
+- Reuse the temporal MetalFX scaler while the active input size varies within the same supported dynamic range and its textures stay compatible.
+- Keep a bounded cache of verified shader containers per offline preparation worker to avoid repeated reads and checksum work for shared stages.
 
 - Coalesce repeated texture notifications as they arrive. Sliced heap walks share an immutable set per frame, and the log reports both received and unique notifications.
 
@@ -23,6 +46,10 @@ exact revision and known limitations.
 - MetalFX temporal upscaling uses compatible reactive masks and discards stale history on abrupt camera changes. Presentation sharpening limits color overshoot at edges.
 
 ### Added
+
+- Record unique Metal pipeline descriptions as the game creates them and prepare the saved catalog before play. The launcher reports prepared and failed entries against the number discovered for that game.
+
+- Added a fullscreen-compatible F9 performance monitor with separate native and displayed frame rates.
 - Keyboard and mouse play on macOS. The game window's view takes key presses, so macOS no longer beeps at each one. Mouse look (`XH_MOUSE_LOOK`, on by default): while the window is in front, the pointer is hidden and held still, and its motion drives the right stick (`XH_MOUSE_SENS`, `XH_MOUSE_FULL`, `XH_MOUSE_FLOOR`, `XH_MOUSE_WINDOW_MS`, `XH_MOUSE_INVERT_Y`). Cmd-Tab gives the pointer back. The keyboard's stand-in pad can be rebound with `XH_KEY_MAP=<control>=<key>|<key>;...`, where mouse buttons are keys `Mouse1` to `Mouse3` (by default the right trigger, the left trigger and the right stick's click). Unit tests cover the stick mapping and the key map. Played locally by the user; the capture fix and the key map were not tried in the game before this commit.
 - Display switches of the `xhost` runtime, all off by default. `XH_TITLE_OUTPUT=<w>x<h>` sets the size of the title's picture (any even size from 640x360 to 7680x4320, of any shape; the title's back-buffer pool is enlarged for sizes above 1920x1080), and `XH_TITLE_OUTPUT=screen` takes the shape of the Mac's full-screen area at 1080 lines, so that full screen is filled without bars. `XH_WINDOW_MODE=fullscreen` opens the window in macOS full screen, `XH_WINDOW_SIZE=<w>x<h>` sets the window's size, the window can be resized and Ctrl-Cmd-F switches full screen. `XH_GPU_UPSCALER=native` leaves the upscaler out: the title renders at its output's size without jitter and its picture is copied across unchanged. Unit tests cover the patch bytes, the drawable's size and the copy; behavior in the title is checked by local runs only.
 - IsDebuggerPresent answers false and OutputDebugString drops its output, the documented behavior of a machine with no debugger attached.

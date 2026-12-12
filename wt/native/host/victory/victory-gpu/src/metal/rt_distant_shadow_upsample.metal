@@ -38,7 +38,7 @@ struct Args {
     // view's end read 0. (Copied from rt_distant_shadow_32.metal.)
     uint b16, b32, b362, b31, f31, b33, b13, b347;
     uint n340, b351, b17, b10, n355, n356, nheap, stencil_in_x;
-    uint b18, pad0, pad1, pad2;
+    uint b18, has_leak_scene, pad1, pad2;
 };
 
 // The converter's descriptor heap entry (24 bytes). (Copied from rt_distant_shadow_32.metal.)
@@ -740,7 +740,7 @@ kernel void cs_rt_distant_shadow_trace_temporal_upsample4x32_tiled(
         }
         // Who runs A (per thread): tile bit 29, st7 != 3, and (mat != 5 or the flip block ran).
         bool lp = (lp_bit29 != 0u) && (st7 != 3u) && (flipC || (mat != 5u));   // 0x804-0x824
-        if (lp) {                                                // 0x828 s_and_saveexec s11, s2
+        if (a.has_leak_scene && lp) {                                                // 0x828 s_and_saveexec s11, s2
             sc[16] += 1u;
             bool occ = leak_plug_trace(t357, P, N2, flipped, bb, avs, x, y, L);
             vis = occ ? 0.0f : 1.0f;                             // v8 @0x15e8

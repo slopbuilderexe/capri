@@ -95,11 +95,9 @@ const PROGRAMS: &[Program] = &[
     },
 ];
 
-struct Made {
-    state: Option<Shared<ProtocolObject<dyn MTLComputePipelineState>>>,
-}
+type KernelState = Shared<ProtocolObject<dyn MTLComputePipelineState>>;
 
-static MADE: [OnceLock<Made>; 8] = [const { OnceLock::new() }; 8];
+static MADE: [OnceLock<Result<KernelState, String>>; PROGRAMS.len()] = [const { OnceLock::new() }; PROGRAMS.len()];
 /// Per program: dispatches run, dispatches refused.
 static TALLY: [[AtomicU64; 2]; 8] = [const { [const { AtomicU64::new(0) }; 2] }; 8];
 static LAST_REFUSAL: std::sync::Mutex<[&'static str; 8]> = std::sync::Mutex::new([""; 8]);
@@ -118,7 +116,7 @@ pub(crate) fn has(hash: &str) -> bool {
     on() && program(hash).is_some()
 }
 
-fn compile(host: &Host, p: &Program) -> Option<Shared<ProtocolObject<dyn MTLComputePipelineState>>> {
+fn compile(host: &Host, p: &Program) -> Result<KernelState, String> {
     let options = MTLCompileOptions::new();
     options.setLanguageVersion(MTLLanguageVersion::Version3_1);
     // (the title's code tests for NaN; the standard functions stay in their fast forms)
@@ -126,25 +124,35 @@ fn compile(host: &Host, p: &Program) -> Option<Shared<ProtocolObject<dyn MTLComp
     let source = format!("{COMMON}\n{}", p.source);
     // (Direct bind, stage 3: a kernel that reads the title's view heap reads its records.)
     let source = if p.heap { super::direct::kernel_source(&source).into_owned() } else { source };
-    let library: Retained<ProtocolObject<dyn MTLLibrary>> = match host.device.newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options)) {
-        Ok(library) => library,
-        Err(e) => {
-            eprintln!("[xhost] native-cs: the kernel for {} does not compile: {}", p.title, e.localizedDescription());
-            return None;
-        }
-    };
-    let function = library.newFunctionWithName(&NSString::from_str(p.kernel))?;
-    match host.device.newComputePipelineStateWithFunction_error(&function) {
-        Ok(state) if state.maxTotalThreadsPerThreadgroup() >= p.group => Some(Shared(state)),
-        Ok(state) => {
-            eprintln!("[xhost] native-cs: the kernel for {} runs at most {} threads a group, the title's group is {}", p.title, state.maxTotalThreadsPerThreadgroup(), p.group);
-            None
-        }
-        Err(e) => {
-            eprintln!("[xhost] native-cs: no pipeline for the kernel of {}: {}", p.title, e.localizedDescription());
-            None
-        }
+    let library: Retained<ProtocolObject<dyn MTLLibrary>> = host.device
+        .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&options))
+        .map_err(|e| format!("{}: {}", p.title, e.localizedDescription()))?;
+    let function = library.newFunctionWithName(&NSString::from_str(p.kernel))
+        .ok_or_else(|| format!("{}: entry point {} is missing", p.title, p.kernel))?;
+    let state = super::archive::compute_state(&host.device, &function)
+        .map_err(|e| format!("{}: {}", p.title, e.localizedDescription()))?;
+    let limit = state.maxTotalThreadsPerThreadgroup();
+    if limit < p.group {
+        return Err(format!("{} requires {} threads per group, device supports {limit}", p.title, p.group));
     }
+    Ok(Shared(state))
+}
+
+/// Warm the very state used by dispatch, including its resource layout and group limit.
+pub(super) fn prepare(host: &Host, hash: &str, container: &[u8]) -> Option<Result<(), String>> {
+    if !on() { return None; }
+    let k = program(hash)?;
+    Some(kernel_resources(k, container).map_err(str::to_owned).and_then(|_| {
+        MADE[k].get_or_init(|| compile(host, &PROGRAMS[k])).as_ref().map(|_| ()).map_err(Clone::clone)
+    }))
+}
+
+fn kernel_resources(k: usize, container: &[u8]) -> Result<Vec<UsedResource>, &'static str> {
+    let used = super::shader::used_resources(container);
+    if used.is_empty() || used.len() + 2 * usize::from(PROGRAMS[k].heap) > MOST {
+        return Err("native kernel: the program's resource list is empty or longer than the kernel's arguments");
+    }
+    Ok(used)
 }
 
 /// What entry `u` of the program's resources is in this call: the title memory behind it.
@@ -207,12 +215,9 @@ pub(super) fn dispatch(run: &mut Run<'_>, record: &DrawCall<'_>, hash: &str, con
 fn encode(run: &mut Run<'_>, record: &DrawCall<'_>, k: usize, container: &[u8]) -> Result<(), &'static str> {
     let p = &PROGRAMS[k];
     let host = run.host;
-    let made = MADE[k].get_or_init(|| Made { state: compile(host, p) });
-    let Some(state) = &made.state else { return Err("native kernel: it did not compile (said at the first use)") };
-    let used = super::shader::used_resources(container);
-    if used.is_empty() || used.len() + 2 * usize::from(p.heap) > MOST {
-        return Err("native kernel: the program's resource list is empty or longer than the kernel's arguments");
-    }
+    let used = kernel_resources(k, container)?;
+    let state = MADE[k].get_or_init(|| compile(host, p).inspect_err(|err| eprintln!("[xhost] native-cs: {err}")))
+        .as_ref().map_err(|_| "native kernel: pipeline creation failed")?;
     // The groups the title asks for.
     enum Groups {
         Given([u32; 3]),
@@ -360,7 +365,7 @@ mod tests {
     fn every_kernel_compiles_and_takes_the_titles_group() {
         let Some(host) = crate::metal::test_host() else { return };
         for p in PROGRAMS {
-            assert!(compile(host, p).is_some(), "{}", p.title);
+            assert!(compile(host, p).is_ok(), "{}", p.title);
         }
     }
 }

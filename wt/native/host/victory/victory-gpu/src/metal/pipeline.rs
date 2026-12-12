@@ -67,7 +67,7 @@ impl Kind {
 }
 
 /// `D3D12_RENDER_TARGET_BLEND_DESC`, enumerations as their numbers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TargetBlend {
     pub(crate) enable: bool,
     pub(crate) logic_enable: bool,
@@ -81,7 +81,7 @@ pub(crate) struct TargetBlend {
     pub(crate) write_mask: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StencilFace {
     pub(crate) fail: u32,
     pub(crate) depth_fail: u32,
@@ -92,7 +92,7 @@ pub(crate) struct StencilFace {
 /// The graphics state of a pipeline described as a stream of subobjects:
 /// the fields of `D3D12_GRAPHICS_PIPELINE_STATE_DESC` the stream carried,
 /// defaults for the rest. Formats are the title's DXGI numbers.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub(crate) struct Graphics {
     pub(crate) alpha_to_coverage: bool,
     pub(crate) independent_blend: bool,
@@ -102,7 +102,9 @@ pub(crate) struct Graphics {
     pub(crate) cull: u32,
     pub(crate) front_counter_clockwise: bool,
     pub(crate) depth_bias: i32,
+    #[serde(with = "super::catalog::float_bits")]
     pub(crate) depth_bias_clamp: f32,
+    #[serde(with = "super::catalog::float_bits")]
     pub(crate) slope_scaled_depth_bias: f32,
     pub(crate) depth_clip: bool,
     pub(crate) multisample: bool,
@@ -535,20 +537,7 @@ impl HostPipeline {
                 // (From the host's pipeline archive when it has the
                 // program, `archive`; else made, and added to it.)
                 let func = shader.function(host)?;
-                let made = match super::archive::get(&host.device) {
-                    Some(archive) => {
-                        let d = objc2_metal::MTLComputePipelineDescriptor::new();
-                        d.setComputeFunction(Some(&func));
-                        archive.make_with(
-                            |list, o| {
-                                d.setBinaryArchives(list);
-                                host.device.newComputePipelineStateWithDescriptor_options_reflection_error(&d, o, None)
-                            },
-                            |a| objc2_metal::MTLBinaryArchive::addComputePipelineFunctionsWithDescriptor_error(a, &d),
-                        )
-                    }
-                    None => host.device.newComputePipelineStateWithFunction_error(&func),
-                };
+                let made = super::archive::compute_state(&host.device, &func);
                 let state = made.map_err(|e| {
                     STATES_REFUSED[2].fetch_add(1, Relaxed);
                     Unavailable::Pipeline(e.localizedDescription().to_string())
@@ -664,11 +653,11 @@ impl HostPipeline {
     /// A render state of the list of pipelines drawn with (`super::drawn`),
     /// made ahead of its first draw by a worker. One Metal refuses is not
     /// kept: the draw that needs it asks again and gets the refusal logged.
-    fn prebuild(&self, host: &Host, description: &Description, variant: &Variant) -> bool {
+    fn prebuild(&self, host: &Host, description: &Description, variant: &Variant) -> Result<(), Unavailable> {
         {
             let mut variants = self.variants.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = variants.get(variant) {
-                return existing.is_ok();
+                return existing.as_ref().map(|_| ()).map_err(Clone::clone);
             }
             variants.insert(*variant, Err(PENDING.clone()));
         }
@@ -681,12 +670,12 @@ impl HostPipeline {
             Ok(state) => {
                 super::drawn::PREBUILT_STATES.fetch_add(1, Relaxed);
                 variants.insert(*variant, Ok(state));
-                true
+                Ok(())
             }
-            Err(_) => {
+            Err(err) => {
                 super::drawn::PREBUILT_REFUSED.fetch_add(1, Relaxed);
                 variants.remove(variant);
-                false
+                Err(err)
             }
         }
     }
@@ -1248,23 +1237,8 @@ impl State {
                 let started = STARTED.fetch_add(1, Relaxed) + 1;
                 eprintln!("capri_warm_processed={} capri_warm_failed={} capri_warm_started={}", counts.0, counts.1, started);
             }
-            let prepared = objc2::rc::autoreleasepool(|_| {
-                let Ok(pipeline) = HostPipeline::new(host, &self.description, shaders.iter().map(|s| (s.stage, s.hash.as_str(), s.container()))) else { return false };
-                if pipeline.pixel_unavailable().is_some() { return false; }
-                if pipeline.compute.is_some() { return true; }
-                let mut variants: Vec<_> = super::drawn::listed(pipeline.key).into_iter().filter_map(|entry| match entry {
-                    super::drawn::Entry::Render(v) => Some(v),
-                    super::drawn::Entry::Compute => None,
-                }).collect();
-                if let Some(v) = self.description.graphics.as_ref().and_then(Graphics::declared_variant) {
-                    if !variants.contains(&v) { variants.push(v); }
-                }
-                let mut ok = !variants.is_empty();
-                for v in variants {
-                    ok &= pipeline.prebuild(host, &self.description, &v);
-                }
-                ok
-            });
+            let prepared = objc2::rc::autoreleasepool(|_| prepare_description(host, &self.description,
+                shaders.iter().map(|s| (s.stage, s.hash.as_str(), s.container()))).is_ok());
             let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
             counts.0 += 1;
             counts.1 += u64::from(!prepared);
@@ -1326,7 +1300,7 @@ impl State {
                         if let Ok(pipeline) = pipeline {
                             for entry in &listed {
                                 if let super::drawn::Entry::Render(variant) = entry {
-                                    pipeline.prebuild(host, &description, variant);
+                                    let _ = pipeline.prebuild(host, &description, variant);
                                 }
                             }
                         }
@@ -1371,6 +1345,41 @@ impl State {
             workers().send(job)
         }
     }
+}
+
+/// Build the same compute state and render-pass variants for a live or replayed description.
+pub(super) fn prepare_description<'a>(host: &Host, description: &Description,
+    shaders: impl Iterator<Item = (&'static str, &'a str, &'a [u8])> + Clone) -> Result<u64, String> {
+    let pipeline = match HostPipeline::new(host, description, shaders.clone()) {
+        Ok(pipeline) => pipeline,
+        Err(err @ Unavailable::Convert(_)) if description.kind == Kind::Compute => {
+            if let Some(("compute", hash, container)) = shaders.clone().next()
+                && let Some(result) = super::native_cs::prepare(host, hash, container)
+            {
+                result?;
+                return Ok(super::drawn::key(description, shaders.map(|(s, h, _)| (s, h))));
+            }
+            return Err(err.to_string());
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+    if let Some(err) = pipeline.pixel_unavailable() { return Err(format!("{err:?}")); }
+    if pipeline.compute.is_some() { return Ok(pipeline.key); }
+    let mut variants: Vec<_> = super::drawn::listed(pipeline.key).into_iter().filter_map(|entry| match entry {
+        super::drawn::Entry::Render(v) => Some(v),
+        super::drawn::Entry::Compute => None,
+    }).collect();
+    if let Some(v) = description.graphics.as_ref().and_then(Graphics::declared_variant) {
+        if !variants.contains(&v) { variants.push(v); }
+    }
+    if variants.is_empty() { return Err("no declared or observed render-pass format".into()); }
+    let mut errors = Vec::new();
+    for v in &variants {
+        if let Err(err) = pipeline.prebuild(host, description, v) {
+            errors.push(format!("{v:?}: {err}"));
+        }
+    }
+    if errors.is_empty() { Ok(pipeline.key) } else { Err(errors.join("; ")) }
 }
 
 type Job = Box<dyn FnOnce() + Send>;

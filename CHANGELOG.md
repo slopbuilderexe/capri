@@ -4,13 +4,47 @@ All notable changes ported from `larp-amd-main` and `larpcity/larp` into Capri (
 
 ## Unreleased
 
+### Added
+
+- Added five MetalFX resolution profiles to Play and Settings. The launcher shows the effective resolution and preserves the manual scale under Custom.
+- Shader preparation now estimates time remaining from completed pipeline descriptions.
+
+- Record unique Metal pipeline descriptions as the game creates them and prepare the saved catalog before play. The launcher reports prepared and failed entries against the number discovered for that game.
+
+- Added the Metal Quality preset and an in-game performance monitor. F9 toggles native and displayed FPS, frame timing, CPU and memory during play.
+
 ### Fixed
+
+- Keep descriptor copies and background scans from claiming material textures as GPU-written. Track streamed Metal texture heaps and fence block-compressed texture copies before subsequent encoders sample baked materials.
+
+- Shader conversion fallbacks now use cache entries specific to the converter build, preserving native AIR shader hits across converter upgrades. Capri can package the macOS Metal Shader Converter from the mounted GPTK 4.0 beta 4 image and resolves the declared entry point of single-stage DXIL shaders.
+
+- Pipeline preparation now builds the native Metal kernels used for supported 64-lane compute shaders. The AIR compiler preserves vertex-to-fragment bindings when a fragment reads only the integer portion of a mixed register. Rejected render variants now report the underlying error.
+
+- Frame generation now spaces presentations from GPU completion using the native frame interval. With the frame pacer on, game time follows the monotonic clock and delayed generated frames yield to new native frames.
+
+- Read material stencil flags from the bound texture view in checkerboard and distant ray-traced shadows.
+- Continue tracing and reconstructing distant shadows from the near and far scenes when the optional light-leak scene has yet to build.
+
+- Refresh cached material views when a GPU bake replaces their texture. Pending mip changes now preserve the baked clothing and skin textures.
+
+- Prepare saved pipeline descriptions even when a previous discovery run exited early. Empty catalogs use 1080p Quality for discovery so a 4K gameplay setting cannot trigger the opening’s FSR size error during warm-up.
+
+- RCAS sharpening now saves the full 0.05 slider increment. MetalFX retains temporal history across eligible dynamic resolution changes within the device’s supported range.
+
+- Shader preparation now checks whether xhost can open an empty pipeline catalog. Optimized release builds are recognized even when the compiler omits the command name from the binary’s text.
+
+- Fixed the default Shift sprint binding and integer render-target clears used by depth-of-field passes. Keyboard Sprint Mode supports both left-stick and A-button control layouts.
 
 - Fresh FEXCore builds use the bundled fmt and xxHash archives expected by Cargo and no longer require an M4-specific compiler target.
 
 - The in-game phone's depth remap can now run when its bound input resolves to a separate scene texture. The renderer preserves depth for missing or placeholder inputs and logs changes in that decision.
 
 ### Changed
+
+- Reuse completed Metal texture fingerprint buffers (up to 256 KiB idle) and stop searching texture heaps at the first exact fit during streaming. Idle texture upload scratch buffers are released earlier under memory pressure, including the final warm buffer at critical pressure.
+
+- Play now reuses successful per-pipeline preparations across launches. New descriptions, changed render-pass variants and previous failures are queued. A manual full pass refreshes the history.
 
 - Coalesce repeated texture notifications as they arrive. Sliced heap walks share an immutable set per frame, and the log reports both received and unique notifications.
 

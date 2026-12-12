@@ -712,13 +712,6 @@ fn show(host: &Host, planes: u32, parameters: *const u8, frame: u64, options: Op
             && !format::integer(texture.format.metal);
         // What a sampling present reports when nothing reaches a window.
         let plane_only = || sampling.then(|| sample_plane(host, &texture, source, None, None));
-        if super::framegen::on() {
-            if wire_on {
-                super::framegen::reset_history();
-            } else {
-                super::framegen::flush_pending_paced();
-            }
-        }
         let window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
         let Some(window) = window.as_ref() else {
             // No window (yet, or none wanted): the plane is still sampled.
@@ -727,6 +720,9 @@ fn show(host: &Host, planes: u32, parameters: *const u8, frame: u64, options: Op
             }
             return plane_only();
         };
+        if wire_on && super::framegen::on() {
+            super::framegen::reset_history();
+        }
         let (Some(passes), true) = (passes(host), showable) else {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(format = format::name(texture.dxgi), samples = texture.samples, "the present plane is not a texture the present pass can sample: nothing is shown"));
@@ -748,6 +744,7 @@ fn show(host: &Host, planes: u32, parameters: *const u8, frame: u64, options: Op
             }
             return plane_only();
         };
+        let can_interpolate = !wire_on && super::framegen::on() && super::framegen::begin_native_present();
         let target = drawable.texture();
         let (dw, dh) = (target.width() as u32, target.height() as u32);
         let place = fit((source[2] - source[0], source[3] - source[1]), (dw, dh));
@@ -792,7 +789,7 @@ fn show(host: &Host, planes: u32, parameters: *const u8, frame: u64, options: Op
                 draw_lit_scene_quad(&scene_enc, passes, full_scene, lit_mean.as_ref());
                 scene_enc.endEncoding();
 
-                if let Some(fg) = super::framegen::finish_scene_and_interpolate(host, &commands, scene_size) {
+                if let Some(fg) = super::framegen::finish_scene_and_interpolate(host, &commands, scene_size, can_interpolate) {
                     let debug_bars = overlay.then(|| bars(frame, dw));
                     if let Some((interp_frames, ema_dt_s)) = fg.interpolated
                         && !interp_frames.is_empty()
@@ -848,9 +845,8 @@ fn show(host: &Host, planes: u32, parameters: *const u8, frame: u64, options: Op
                         commands.commit();
                         super::detile::poll_fingerprints();
                         add(&C.presented, 1);
-                        add(&C.interpolated, interp_frames.len() as u64);
+                        add(&C.interpolated, 1);
                         super::framegen::schedule_paced_batch(
-                            host,
                             window.layer.clone(),
                             commands.clone(),
                             staged_batch,

@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CryptoKit
 
 struct LaunchPlan {
     let binaryPath: String
@@ -61,6 +62,13 @@ enum GameLauncherService {
         return BundledRuntime.inspect().xhostPath
             ?? report?.defaultBinaryPath
             ?? rootURL.appendingPathComponent("wt/native/host/target/aarch64-apple-darwin/fast/xhost").path
+    }
+
+    static func catalogURL(for exeURL: URL) throws -> URL {
+        let attrs = try FileManager.default.attributesOfItem(atPath: exeURL.path)
+        let identity = "\(exeURL.standardizedFileURL.path)\n\(attrs[.size] ?? 0)\n\((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+        let key = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        return CapriData.shaderCacheURL.appendingPathComponent("catalog-v1/" + key)
     }
 
     static func buildPlan(config: LauncherConfig, report: RomValidationReport?, runNameOverride: String? = nil) throws -> LaunchPlan {
@@ -147,6 +155,7 @@ enum GameLauncherService {
         // too for what its own folder lacks, and leaves that folder as it is.
         let shaderCache = CapriData.shaderCacheURL
         env["XH_SHADER_METAL_CACHE"] = shaderCache.path
+        env["XH_GPU_CATALOG"] = try catalogURL(for: exeURL).path
         if ShaderStore.earlierHoldsFiles(dumpFolder: rootPath) {
             env["XH_SHADER_METAL_CACHE_ALSO"] = ShaderStore.earlierURL(dumpFolder: rootPath).path
         }
@@ -237,20 +246,14 @@ enum GameLauncherService {
         for custom in config.customEnvVars where custom.enabled {
             let k = custom.key.trimmingCharacters(in: .whitespacesAndNewlines)
             if !k.isEmpty {
+                if k == "XH_TITLE_RENDER_SCALE" { env.removeValue(forKey: DisplayInfo.MetalFXProfile.key) }
                 env[k] = custom.value
             }
         }
 
         // Validate the final environment so saved scales and custom overrides use
         // the same resource limits as the two launcher controls.
-        let requestedOutput = DisplayInfo.outputSize(env["XH_TITLE_OUTPUT"] ?? "")
-        let resolution = DisplayInfo.renderPlan(env)
-        if resolution.output != requestedOutput {
-            env["XH_TITLE_OUTPUT"] = "\(resolution.output.width)x\(resolution.output.height)"
-        }
-        if resolution.scale != DisplayInfo.renderScale(env["XH_TITLE_RENDER_SCALE"] ?? "") {
-            env["XH_TITLE_RENDER_SCALE"] = String(resolution.scale)
-        }
+        DisplayInfo.applyRenderPlan(to: &env)
 
         // Recording / Log setup
         let logPath: String

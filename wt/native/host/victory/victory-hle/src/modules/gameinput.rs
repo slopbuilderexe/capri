@@ -133,8 +133,8 @@ trait Source: Send {
 
 /// `XH_PAD_KEYS` (default on; `0` turns it off): the fuller keyboard map for playing
 /// without a pad, on top of `FALLBACK_BUTTONS`: Space and keypad Enter are A, R is X,
-/// F is Y (and G the left stick click, which F had), P is Menu, either Shift is the
-/// right trigger and either Control the left trigger.
+/// F is Y (and G the left stick click, which F had), P is Menu, either Shift
+/// sprints while moving, and either Control is the left trigger.
 fn play_keys() -> bool {
     static ON: LazyLock<bool> =
         LazyLock::new(|| !std::env::var("XH_PAD_KEYS").is_ok_and(|v| v == "0"));
@@ -151,7 +151,7 @@ const PLAY_BUTTONS: [(u8, u32); 6] = [
     (b'M', VIEW),
 ];
 
-fn fallback(keys: &[KeyState]) -> PadState {
+fn fallback(keys: &[KeyState], sprint_since: &mut Option<u64>, timestamp: u64) -> PadState {
     static MAP: LazyLock<Vec<(u8, Control)>> = LazyLock::new(|| {
         let mut map = default_map(play_keys());
         if let Ok(spec) = std::env::var("XH_KEY_MAP") {
@@ -160,12 +160,22 @@ fn fallback(keys: &[KeyState]) -> PadState {
         }
         map
     });
-    stand_in(keys, &MAP)
+    static MODE: LazyLock<SprintMode> = LazyLock::new(|| match std::env::var("XH_SPRINT_MODE").as_deref() {
+        Ok("hold") => SprintMode::HoldStick,
+        Ok("tap") => SprintMode::TapA,
+        Ok("holda") => SprintMode::HoldA,
+        _ => SprintMode::ClickStick,
+    });
+    keyboard_pad(keys, &MAP, sprint_since, timestamp, *MODE)
 }
+
+#[derive(Clone, Copy)]
+enum SprintMode { ClickStick, HoldStick, TapA, HoldA }
 
 /// What a key drives on the stand-in pad: a button, a trigger, or one direction of a stick.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Control {
+    Sprint,
     Button(u32),
     LeftTrigger,
     RightTrigger,
@@ -176,7 +186,8 @@ enum Control {
 }
 
 /// The names `XH_KEY_MAP` gives the stand-in pad's controls.
-const CONTROLS: [(&str, Control); 24] = [
+const CONTROLS: [(&str, Control); 25] = [
+    ("Sprint", Control::Sprint),
     ("A", Control::Button(A)),
     ("B", Control::Button(B)),
     ("X", Control::Button(X)),
@@ -237,7 +248,7 @@ fn key_by_name(name: &str) -> Option<u8> {
 }
 
 /// The default keys of the stand-in pad (virtual key, control); `play` adds `PLAY_BUTTONS`,
-/// the Shift and Control triggers, and makes F the Y button.
+/// Shift sprint and the Control triggers, and makes F the Y button.
 fn default_map(play: bool) -> Vec<(u8, Control)> {
     let mut map: Vec<(u8, Control)> = FALLBACK_BUTTONS
         .iter()
@@ -246,7 +257,7 @@ fn default_map(play: bool) -> Vec<(u8, Control)> {
         .collect();
     if play {
         map.extend(PLAY_BUTTONS.iter().map(|&(vk, bit)| (vk, Control::Button(bit))));
-        map.extend([(0xA2, Control::LeftTrigger), (0xA3, Control::LeftTrigger), (0xA0, Control::RightTrigger), (0xA1, Control::RightTrigger)]);
+        map.extend([(0xA2, Control::LeftTrigger), (0xA3, Control::LeftTrigger), (0xA0, Control::Sprint), (0xA1, Control::Sprint)]);
     }
     map.extend([
         (b'Z', Control::LeftTrigger),
@@ -271,6 +282,7 @@ fn default_map(play: bool) -> Vec<(u8, Control)> {
 /// of `CONTROLS`, keys those of `key_by_name`. Returns the entries it did not understand.
 fn apply_key_map(map: &mut Vec<(u8, Control)>, spec: &str) -> Vec<String> {
     let mut skipped = Vec::new();
+    let mut explicit_sprint = false;
     for entry in spec.split([';', ',']).map(str::trim).filter(|e| !e.is_empty()) {
         let Some((name, keys)) = entry.split_once(['=', ':']) else {
             skipped.push(entry.to_owned());
@@ -285,20 +297,31 @@ fn apply_key_map(map: &mut Vec<(u8, Control)>, spec: &str) -> Vec<String> {
             skipped.push(entry.to_owned());
             continue;
         }
+        explicit_sprint |= control == Control::Sprint;
         map.retain(|&(_, c)| c != control);
         map.extend(keys.into_iter().flatten().map(|vk| (vk, control)));
+    }
+    if !explicit_sprint {
+        // A pre-existing custom Shift assignment takes priority over the new default.
+        for vk in [0xA0, 0xA1] {
+            if map.iter().any(|&(k, c)| k == vk && c != Control::Sprint) {
+                map.retain(|&(k, c)| k != vk || c != Control::Sprint);
+            }
+        }
     }
     skipped
 }
 
 /// The stand-in pad for the keys held, by `map`.
-fn stand_in(keys: &[KeyState], map: &[(u8, Control)]) -> PadState {
+fn keyboard_pad(keys: &[KeyState], map: &[(u8, Control)], sprint_since: &mut Option<u64>, timestamp: u64, mode: SprintMode) -> PadState {
+    let mut sprint = false;
     let mut pad = PadState::default();
     for &(vk, control) in map {
         if !keys.iter().any(|k| k.virtual_key == vk) {
             continue;
         }
         match control {
+            Control::Sprint => sprint = true,
             Control::Button(bit) => pad.buttons |= bit,
             Control::LeftTrigger => pad.left_trigger = 1.0,
             Control::RightTrigger => pad.right_trigger = 1.0,
@@ -310,6 +333,20 @@ fn stand_in(keys: &[KeyState], map: &[(u8, Control)]) -> PadState {
     }
     for axis in [&mut pad.left_x, &mut pad.left_y, &mut pad.right_x, &mut pad.right_y] {
         *axis = axis.clamp(-1.0, 1.0);
+    }
+    // Use elapsed time so extra polls from the guest don't accelerate taps.
+    if sprint && (pad.left_x != 0.0 || pad.left_y != 0.0) {
+        let start = *sprint_since.get_or_insert(timestamp);
+        let elapsed = timestamp.saturating_sub(start);
+        pad.buttons |= match mode {
+            SprintMode::ClickStick if elapsed < 180_000 => LEFT_STICK,
+            SprintMode::HoldStick => LEFT_STICK,
+            SprintMode::TapA if elapsed % 320_000 < 160_000 => A,
+            SprintMode::HoldA => A,
+            _ => 0,
+        };
+    } else {
+        *sprint_since = None;
     }
     pad
 }
@@ -523,6 +560,7 @@ struct Slot {
 }
 
 struct State {
+    sprint_since: Option<u64>,
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -572,6 +610,7 @@ impl Hub {
             source: Mutex::new(source),
             one_pad,
             state: Mutex::new(State {
+                sprint_since: None,
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -668,11 +707,11 @@ impl State {
         (keys, mouse): (Vec<KeyState>, PadState),
     ) -> Vec<Event> {
         let now = now();
-        let stand_in = |keys: &[KeyState]| merged(fallback(keys), mouse);
+        let keyboard = merged(fallback(&keys, &mut self.sprint_since, now), mouse);
         let board = |keys: Vec<KeyState>| -> Vec<KeyState> { keys.into_iter().filter(|k| !is_mouse_key(k.virtual_key)).collect() };
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(stand_in(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(keyboard, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(board(keys))), now, &mut events);
             return events;
@@ -681,7 +720,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(stand_in(&keys)));
+        let fallback = (!any_pad).then_some(Value::Pad(keyboard));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(board(keys))), now, &mut events);
         events
@@ -2842,8 +2881,8 @@ mod mac_tests {
     #[test]
     fn enter_on_the_keyboard_is_a_on_the_stand_in_pad() {
         let keys = [KeyState { scan_code: 0x1C, virtual_key: 0x0D, ..Default::default() }];
-        assert_eq!(fallback(&keys).buttons, A);
-        assert_eq!(fallback(&[]).buttons, 0);
+        assert_eq!(fallback(&keys, &mut None, 0).buttons, A);
+        assert_eq!(fallback(&[], &mut None, 0).buttons, 0);
     }
 
     #[test]
@@ -2872,7 +2911,21 @@ mod mac_tests {
     #[test]
     fn the_key_map_can_be_changed() {
         let held = |vks: &[u8]| -> Vec<KeyState> { vks.iter().map(|&virtual_key| KeyState { virtual_key, ..Default::default() }).collect() };
+        let stand_in = |keys: &[KeyState], map: &[(u8, Control)]| keyboard_pad(keys, map, &mut None, 0, SprintMode::ClickStick);
         let mut map = default_map(true);
+        let mut since = None;
+        let mut sample = |vks: &[u8], time| keyboard_pad(&held(vks), &map, &mut since, time, SprintMode::ClickStick);
+        assert_eq!(sample(&[0xA0], 0).buttons, 0);
+        let running = sample(&[0xA0, b'W'], 100);
+        assert_eq!((running.buttons, running.left_y, running.right_trigger), (LEFT_STICK, 1.0, 0.0));
+        assert_eq!(sample(&[0xA0, b'W'], 200_000).buttons, 0);
+        assert_eq!(sample(&[b'W'], 201_000).buttons, 0);
+        assert_eq!(sample(&[0xA1, b'W'], 202_000).buttons, LEFT_STICK);
+        let chord = held(&[0xA0, b'W']);
+        let alternate = |mode, time| keyboard_pad(&chord, &map, &mut Some(0), time, mode).buttons;
+        assert_eq!(alternate(SprintMode::HoldStick, 500_000), LEFT_STICK);
+        assert_eq!(alternate(SprintMode::HoldA, 500_000), A);
+        assert_eq!([0, 160_000, 320_000].map(|t| alternate(SprintMode::TapA, t)), [A, 0, A]);
         // The defaults: mouse buttons are the triggers, W is forward, Space is A.
         assert_eq!(stand_in(&held(&[VK_MOUSE_LEFT, VK_MOUSE_RIGHT]), &map).right_trigger, 1.0);
         assert_eq!(stand_in(&held(&[VK_MOUSE_RIGHT]), &map).left_trigger, 1.0);

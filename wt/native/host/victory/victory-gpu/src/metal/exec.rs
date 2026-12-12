@@ -22,7 +22,7 @@ use std::hash::{Hash, Hasher};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLBlitOption, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLBlitCommandEncoder, MTLBlitOption, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLCommandQueue, MTLDevice, MTLLoadAction, MTLOrigin, MTLRenderPassDescriptor, MTLResourceOptions, MTLSize,
     MTLStoreAction, MTLTexture,
 };
@@ -1023,7 +1023,18 @@ impl Run<'_> {
     }
 
     pub(super) fn end_blit(&mut self, blit: &ProtocolObject<dyn MTLBlitCommandEncoder>) {
-        if super::untracked_buffers()
+        self.finish_blit(blit, super::untracked_buffers());
+    }
+
+    // Baked BC textures can be sampled indirectly through a descriptor heap.
+    // Order the next encoder after the copy even when buffer tracking is on.
+    fn end_texture_write(&mut self, blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, to: &HostTexture) {
+        self.finish_blit(blit, super::untracked_buffers() || to.format.class == Class::Block);
+        to.host_wrote();
+    }
+
+    fn finish_blit(&mut self, blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, fence_writes: bool) {
+        if fence_writes
             && let Some(fence) = self.signal_engine_fence(ENG_BLIT)
         {
             blit.updateFence(&fence);
@@ -1160,6 +1171,21 @@ impl Run<'_> {
     /// A whole-view colour clear: held for the next render pass
     /// ([`fold_clears`]), else a pass of its own.
     fn clear_color(&mut self, target: &Target, color: [f32; 4]) {
+        if clear::needs_uint_draw(target.format, color)
+            && !matches!(target.view.textureType(), objc2_metal::MTLTextureType::Type1D | objc2_metal::MTLTextureType::Type1DArray)
+        {
+            self.flush_clears();
+            let (width, height) = target.size();
+            let full = Rect { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+            let host = self.host;
+            if self.commands().is_some_and(|commands| clear::color(host, commands, target, color, &[full])) {
+                target.texture.host_wrote();
+                add(&C.passes, 1);
+                add(&C.clears_color, 1);
+                return;
+            }
+            // Keep the finite descriptor clear available if the typed pipeline cannot be made.
+        }
         if fold_clears() {
             let one = PendingClear { target: target.clone(), depth: None, color };
             let key = one.key();
@@ -1196,12 +1222,7 @@ impl Run<'_> {
         attachment.setDepthPlane(target.plane as usize);
         attachment.setLoadAction(MTLLoadAction::Clear);
         attachment.setStoreAction(MTLStoreAction::Store);
-        attachment.setClearColor(MTLClearColor {
-            red: f64::from(color[0]),
-            green: f64::from(color[1]),
-            blue: f64::from(color[2]),
-            alpha: f64::from(color[3]),
-        });
+        attachment.setClearColor(super::clear::load_color(target.format, color));
         self.empty_pass(&pass, super::gputime::Kind::Clear);
         target.texture.host_wrote();
         if !fold_clears() {
@@ -1428,13 +1449,9 @@ impl Run<'_> {
             (CopyEnd::Texture { texture: to, subresource: to_sub }, CopyEnd::Texture { texture: from, subresource: from_sub }) => {
                 let (to_level, to_slice) = match subresource(to, *to_sub) {
                     Subresource::Host(l, s) => (l, s),
-                    Subresource::Skipped => {
-                        // A GPU-baked mip above `XH_GPU_TEXTURE_MAX` is omitted on the host,
-                        // but still marks the destination as host-written so CPU detile/LRU
-                        // does not overwrite or evict the lower mips that do land.
-                        to.host_wrote();
-                        return;
-                    }
+                    // No backing for this mip. Publish the GPU writer only once
+                    // a retained mip actually receives an encoded copy.
+                    Subresource::Skipped => return,
                     Subresource::Invalid => return stats::unsupported("a texture copy naming a subresource the texture does not have"),
                 };
                 let (from_level, from_slice) = match subresource(from, *from_sub) {
@@ -1475,8 +1492,7 @@ impl Run<'_> {
                         MTLOrigin { x: copy.at[0] as usize, y: copy.at[1] as usize, z: copy.at[2] as usize },
                     );
                 }
-                self.end_blit(&blit);
-                to.host_wrote();
+                self.end_texture_write(&blit, to);
                 to.mark_depth_ahead();
                 add(&C.copies_texture_to_texture, 1);
                 if super::flow::on() {
@@ -1486,10 +1502,7 @@ impl Run<'_> {
             (CopyEnd::Texture { texture: to, subresource: to_sub }, CopyEnd::Memory { address, format, width, height, depth, row_pitch }) => {
                 let (level, slice) = match subresource(to, *to_sub) {
                     Subresource::Host(l, s) => (l, s),
-                    Subresource::Skipped => {
-                        to.host_wrote();
-                        return;
-                    }
+                    Subresource::Skipped => return,
                     Subresource::Invalid => return stats::unsupported("a texture copy naming a subresource the texture does not have"),
                 };
                 let Some((rows, bytes, element)) = linear_rows(*format, *width, *height, *depth, *row_pitch) else {
@@ -1525,8 +1538,7 @@ impl Run<'_> {
                         MTLOrigin { x: copy.at[0] as usize, y: copy.at[1] as usize, z: copy.at[2] as usize },
                     );
                 }
-                self.end_blit(&blit);
-                to.host_wrote();
+                self.end_texture_write(&blit, to);
                 add(&C.copies_memory_to_texture, 1);
                 if super::flow::on() {
                     super::flow::copy(&super::flow::memory(*address as u64), &super::flow::texture(to));
@@ -1694,8 +1706,7 @@ impl Run<'_> {
                 MTLOrigin { x, y, z: 0 },
             );
         }
-        self.end_blit(&blit);
-        to.host_wrote();
+        self.end_texture_write(&blit, to);
         add(&C.copies_texture_to_texture, 1);
         add(&C.copies_between_formats, 1);
         if super::flow::on() {

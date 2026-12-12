@@ -137,6 +137,16 @@ enum EnvCatalog {
             isAdvanced: false
         ),
         EnvVarDefinition(
+            key: DisplayInfo.MetalFXProfile.key,
+            title: "MetalFX Profile",
+            oneLiner: "Select the input resolution for MetalFX. Custom uses your saved render scale.",
+            category: .displayGraphics,
+            control: .picker(DisplayInfo.MetalFXProfile.allCases.map { EnvOption(value: $0.rawValue, label: $0.label) }),
+            recommendedValue: "custom",
+            recommendedLabel: "Custom",
+            isAdvanced: false
+        ),
+        EnvVarDefinition(
             key: "XH_TITLE_RENDER_SCALE",
             title: "Render Scale",
             oneLiner: "Internal resolution as a percentage of output. Series S uses up to 1344×756 internally.",
@@ -220,8 +230,8 @@ enum EnvCatalog {
         ),
         EnvVarDefinition(
             key: "XH_GPU_FRAMEGEN_PACE",
-            title: "Frame Gen Half-Frame Pacer",
-            oneLiner: "Paces interpolated midpoint frames evenly (off presents immediately).",
+            title: "Frame Generation Pacing",
+            oneLiner: "Spaces generated frames across each native frame interval and keeps the game clock at real time.",
             category: .displayGraphics,
             control: .toggle(onValue: "1", offValue: "0"),
             recommendedValue: "1",
@@ -793,7 +803,7 @@ enum EnvCatalog {
         EnvVarDefinition(
             key: "XH_CLOCK_PACE_MS",
             title: "Frame Pacing Target",
-            oneLiner: "Most game time one frame may advance (100 ms keeps the world at real speed down to 10 FPS).",
+            oneLiner: "Maximum game time per native frame. Frame Generation Pacing uses the real-time clock when frame generation is on.",
             category: .memoryPacing,
             control: .picker([
                 EnvOption(value: "100", label: "100 ms (world at real speed)"),
@@ -999,6 +1009,41 @@ enum EnvCatalog {
             isAdvanced: false
         ),
         EnvVarDefinition(
+            key: "XH_SPRINT_MODE",
+            title: "Keyboard Sprint Mode",
+            oneLiner: "Choose the gamepad action your in-game control layout uses for sprint.",
+            category: .audioInterface,
+            control: .picker([
+                EnvOption(value: "click", label: "Click left stick"),
+                EnvOption(value: "hold", label: "Hold left stick"),
+                EnvOption(value: "tap", label: "Tap A repeatedly"),
+                EnvOption(value: "holda", label: "Hold A")
+            ]),
+            recommendedValue: "click",
+            recommendedLabel: "Click left stick",
+            isAdvanced: false
+        ),
+        EnvVarDefinition(
+            key: "CAPRI_PREPARE_BEFORE_PLAY",
+            title: "Prepare Discovered Pipelines Before Play",
+            oneLiner: "Before play, prepare new or changed pipelines and retry previous failures. Reuse successful preparations.",
+            category: .gpuShaders,
+            control: .toggle(onValue: "1", offValue: "0"),
+            recommendedValue: "1",
+            recommendedLabel: "On",
+            isAdvanced: false
+        ),
+        EnvVarDefinition(
+            key: "XH_PERF_MONITOR",
+            title: "In-Game Performance Monitor",
+            oneLiner: "Shows native and displayed FPS, frame time, GPU time, CPU and memory. Toggle with F9.",
+            category: .audioInterface,
+            control: .toggle(onValue: "1", offValue: "0"),
+            recommendedValue: "1",
+            recommendedLabel: "On",
+            isAdvanced: false
+        ),
+        EnvVarDefinition(
             key: "XH_TITLE_HUD",
             title: "Live Title-Bar HUD",
             oneLiner: "Displays FPS, frame time, and GPU metrics in the game title bar.",
@@ -1141,7 +1186,19 @@ enum EnvCatalog {
             "XH_TITLE_RENDER_SCALE": "0.5001", "XH_GPU_FRAMEGEN": "off"
         ]) { _, preset in preset }
     )
-    static let presets: [LauncherPreset] = [hardwarePreset, native15,
+    static let metalQuality = LauncherPreset(
+        id: "metal_quality", name: "Metal Quality",
+        subtitle: "720p scene at 1080p output · higher texture detail · Metal ray tracing",
+        icon: "sparkles", renderMode: .lit,
+        overrides: hardwarePreset.overrides.merging([
+            "XH_TITLE_OUTPUT": "1920x1080", "XH_TITLE_RENDER_SCALE": "0.6667",
+            DisplayInfo.MetalFXProfile.key: DisplayInfo.MetalFXProfile.quality.rawValue,
+            "XH_GPU_UPSCALER": "metalfx", "XH_GPU_SHARPEN": "0.25",
+            "XH_GPU_TEXTURE_MAX": MacHardwareProfile.current.memoryGB >= 24 ? "1024" : "512",
+            "XH_GPU_NATIVE_TARGET": "0"
+        ]) { _, preset in preset }
+    )
+    static let presets: [LauncherPreset] = [hardwarePreset, metalQuality, native15,
         LauncherPreset(
             id: "m4_16gb_30fps_mission",
             name: "Mission Mode (Metal RT + RCAS)",

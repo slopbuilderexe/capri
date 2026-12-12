@@ -302,14 +302,60 @@ struct ScratchSlot {
 struct HashBuffer {
     buffer: Buffer,
     result_offset: usize,
+    device: usize,
+    capacity: usize,
+}
+
+// Retain at most 256 KiB of idle shared buffers. Large bursts can still submit
+// exact-sized buffers without waiting for earlier batches to finish.
+const MAX_HASH_BUFFER_BYTES: usize = 64 << 10;
+const MAX_IDLE_HASH_BUFFERS: usize = 4;
+static IDLE_HASH_BUFFERS: Mutex<Vec<HashBuffer>> = Mutex::new(Vec::new());
+static HASH_BUFFER_REUSES: AtomicU64 = AtomicU64::new(0);
+
+fn hash_buffer_layout(count: usize) -> Option<(usize, usize)> {
+    if count == 0 || u32::try_from(count).is_err() {
+        return None;
+    }
+    let offset = count.checked_mul(size_of::<HashJob>())?.checked_next_multiple_of(ALIGN_256)?;
+    let bytes = offset.checked_add(count.checked_mul(size_of::<u64>())?)?;
+    let capacity = if bytes <= MAX_HASH_BUFFER_BYTES { bytes.next_power_of_two() } else { bytes };
+    Some((offset, capacity))
 }
 
 impl HashBuffer {
     fn new(host: &Host, count: usize) -> Option<Self> {
-        let result_offset = count.checked_mul(size_of::<HashJob>())?.checked_next_multiple_of(256)?;
-        let bytes = result_offset.checked_add(count.checked_mul(size_of::<u64>())?)?;
-        let buffer = Shared(host.device.newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)?);
-        Some(Self { buffer, result_offset })
+        let (result_offset, capacity) = hash_buffer_layout(count)?;
+        let device = device_ptr(host);
+        if capacity <= MAX_HASH_BUFFER_BYTES {
+            let mut idle = IDLE_HASH_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+            idle.retain(|h| h.device == device);
+            if let Some((idx, _)) = idle.iter().enumerate()
+                .filter(|(_, h)| h.capacity >= capacity)
+                .min_by_key(|(_, h)| h.capacity)
+            {
+                let mut hash = idle.swap_remove(idx);
+                hash.result_offset = result_offset;
+                HASH_BUFFER_REUSES.fetch_add(1, Relaxed);
+                return Some(hash);
+            }
+        }
+        let buffer = Shared(host.device.newBufferWithLength_options(capacity, MTLResourceOptions::StorageModeShared)?);
+        Some(Self { buffer, result_offset, device, capacity })
+    }
+
+    // Only called after successful GPU completion and CPU readback of all results.
+    fn recycle(self) {
+        if self.capacity <= MAX_HASH_BUFFER_BYTES {
+            let mut idle = IDLE_HASH_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() < MAX_IDLE_HASH_BUFFERS {
+                idle.push(self);
+            } else if let Some(smallest) = idle.iter_mut().min_by_key(|h| h.capacity)
+                && smallest.capacity < self.capacity
+            {
+                *smallest = self;
+            }
+        }
     }
 }
 
@@ -393,30 +439,35 @@ fn acquire_slot(state: &mut DetileState, host: &Host) -> Option<usize> {
     Some(idx)
 }
 
-/// Drops completed detile scratch slots beyond 1 warm slot that have been idle
-/// for >= 60 frames, reclaiming up to 24 MiB of burst `StorageModePrivate` RAM.
-pub(crate) fn trim_idle_scratch(frame: u64) {
+fn retire_scratch_slot(pressure: super::budget::Pressure, remaining: usize, idle_frames: u64) -> bool {
+    use super::budget::Pressure;
+    let (warm_slots, grace_frames) = match pressure {
+        Pressure::Normal => (1, 60),
+        Pressure::High => (1, 15),
+        Pressure::Critical => (0, 4),
+    };
+    remaining > warm_slots && idle_frames >= grace_frames
+}
+
+/// Shrink the staging ring between streaming bursts. A pending encoder refers
+/// to its slot by index, so keep the entire ring stable until it is submitted.
+pub(crate) fn trim_idle_scratch(frame: u64, pressure: super::budget::Pressure) {
     let Ok(mut state) = DETILE.try_lock() else { return };
-    if state.pending.is_some() || state.slots.len() <= 1 {
+    if state.pending.is_some() {
         return;
     }
-    let mut kept = 0usize;
     let mut i = 0;
     while i < state.slots.len() {
-        let idle = state.slots[i].in_flight.as_ref().is_none_or(|c| cmd_done(c.status()))
-            && frame.saturating_sub(state.slots[i].last_used_frame) >= 60;
-        if idle && kept >= 1 {
+        let slot = &state.slots[i];
+        if retire_scratch_slot(pressure, state.slots.len(), frame.saturating_sub(slot.last_used_frame))
+            && slot.in_flight.as_ref().is_none_or(|c| cmd_done(c.status()))
+        {
             state.slots.swap_remove(i);
         } else {
-            kept += 1;
             i += 1;
         }
     }
-    if !state.slots.is_empty() {
-        state.next_slot %= state.slots.len();
-    } else {
-        state.next_slot = 0;
-    }
+    state.next_slot %= state.slots.len().max(1);
 }
 
 fn ensure_batch<'a>(state: &'a mut DetileState, host: &Host) -> Option<&'a mut PendingBatch> {
@@ -900,6 +951,7 @@ pub(crate) fn poll_fingerprints() {
                 GPU_HASH_CHANGES.fetch_add(1, Relaxed);
             }
         }
+        batch.hash.recycle();
     }
 }
 
@@ -909,7 +961,7 @@ pub(crate) fn summary() -> String {
         return String::new();
     }
     format!(
-        " [detile: uploads={} ({} MB) batches={} fallbacks={} gpu_hash_batches={} jobs={} ({} MB) changes={}]",
+        " [detile: uploads={} ({} MB) batches={} fallbacks={} gpu_hash_batches={} jobs={} ({} MB) changes={} hash_buffer_reuses={}]",
         GPU_UPLOADS.load(Relaxed),
         GPU_UPLOAD_BYTES.load(Relaxed) >> 20,
         GPU_BATCHES.load(Relaxed),
@@ -918,6 +970,7 @@ pub(crate) fn summary() -> String {
         GPU_HASH_JOBS.load(Relaxed),
         GPU_HASH_BYTES.load(Relaxed) >> 20,
         GPU_HASH_CHANGES.load(Relaxed),
+        HASH_BUFFER_REUSES.load(Relaxed),
     )
 }
 
@@ -943,6 +996,37 @@ mod tests {
             sample_quality: 0,
             layout: 0,
             flags: 0,
+        }
+    }
+
+    #[test]
+    fn idle_scratch_releases_the_last_slot_only_under_critical_pressure() {
+        use super::super::budget::Pressure::*;
+        assert!(!retire_scratch_slot(Normal, 2, 59));
+        assert!(retire_scratch_slot(Normal, 2, 60));
+        assert!(!retire_scratch_slot(High, 2, 14));
+        assert!(retire_scratch_slot(High, 2, 15));
+        assert!(!retire_scratch_slot(High, 1, 60));
+        assert!(!retire_scratch_slot(Critical, 1, 3));
+        assert!(retire_scratch_slot(Critical, 1, 4));
+    }
+
+    #[test]
+    fn fingerprint_workspace_fits_aligned_results_and_bounds_cached_sizes() {
+        assert_eq!(hash_buffer_layout(0), None);
+        assert_eq!(hash_buffer_layout(usize::MAX), None);
+        assert_eq!(hash_buffer_layout(1), Some((256, 512)));
+        for count in 1..=4096 {
+            let (offset, capacity) = hash_buffer_layout(count).unwrap();
+            assert_eq!(offset % 256, 0);
+            assert!(offset >= count * size_of::<HashJob>());
+            let end = offset + count * size_of::<u64>();
+            assert!(end <= capacity);
+            if capacity > MAX_HASH_BUFFER_BYTES {
+                assert_eq!(capacity, end);
+            } else {
+                assert!(capacity.is_power_of_two());
+            }
         }
     }
 

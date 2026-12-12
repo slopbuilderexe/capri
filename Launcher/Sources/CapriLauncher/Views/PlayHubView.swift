@@ -269,16 +269,23 @@ struct PlayHubView: View {
                     rec: upscalerIsNative ? "Upscaler off: native" : recommended("XH_TITLE_RENDER_SCALE"),
                     modified: appState.isModified("XH_TITLE_RENDER_SCALE")
                 ) {
-                    Picker("", selection: binding(for: "XH_TITLE_RENDER_SCALE")) {
-                        ForEach(renderScaleChoices, id: \.value) { choice in
-                            Text(choice.label).tag(choice.value)
+                    if DisplayInfo.MetalFXProfile.active(in: appState.config.envValues) != .custom {
+                        let plan = DisplayInfo.renderPlan(appState.config.envValues)
+                        let inside = DisplayInfo.renderSize(output: plan.output, scale: plan.scale)
+                        Text("\(inside.width)×\(inside.height) · \(Int((plan.scale * 100).rounded()))%")
+                            .help("Effective scene resolution after the console limit. Select Custom to edit it.")
+                    } else {
+                        Picker("", selection: binding(for: "XH_TITLE_RENDER_SCALE")) {
+                            ForEach(renderScaleChoices, id: \.value) { choice in
+                                Text(choice.label).tag(choice.value)
+                            }
                         }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .disabled(upscalerIsNative)
+                        .opacity(upscalerIsNative ? 0.5 : 1.0)
                     }
-                    .labelsHidden()
-                    .pickerStyle(.menu)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .disabled(upscalerIsNative)
-                    .opacity(upscalerIsNative ? 0.5 : 1.0)
                 }
 
                 // 2. Texture Resolution
@@ -361,6 +368,24 @@ struct PlayHubView: View {
                     }
                     .toggleStyle(.switch)
                     .controlSize(.small)
+                }
+
+                if mfxOn {
+                    quickTile(
+                        title: "MetalFX Profile",
+                        icon: "slider.horizontal.3",
+                        accent: CapriPalette.emerald,
+                        rec: "Applies on launch",
+                        modified: appState.isModified(DisplayInfo.MetalFXProfile.key)
+                    ) {
+                        Picker("MetalFX Profile", selection: binding(for: DisplayInfo.MetalFXProfile.key)) {
+                            ForEach(DisplayInfo.MetalFXProfile.allCases, id: \.self) { profile in
+                                Text(profile.label).tag(profile.rawValue)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                    }
                 }
 
                 // 6. Frame Generation (MetalFX 2x / LARP MVFG 2x/3x/4x)
@@ -613,7 +638,7 @@ struct PlayHubView: View {
             }
             .buttonStyle(GlassActionButtonStyle(tint: shadersPrepared ? CapriPalette.emerald : CapriPalette.amber))
             .disabled(appState.validationReport?.isPlayable != true || appState.isLaunching || appState.warmup != nil)
-            .help("Runs the opening of the game unseen once, so its shaders are compiled before you play. Kept in Capri's data folder.")
+            .help("Prepare this game’s discovered pipelines before play.")
 
             Spacer()
 

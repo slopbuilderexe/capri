@@ -49,7 +49,7 @@ enum KeyBindings {
 
     static let groups: [(PadControlGroup, [PadControl])] = [
         (.buttons, [
-            PadControl(id: "A", pad: "A", action: "Accept / Sprint", defaults: ["Enter", "Space"]),
+            PadControl(id: "A", pad: "A", action: "Accept", defaults: ["Enter", "Space"]),
             PadControl(id: "B", pad: "B", action: "Back / Melee", defaults: ["Backspace"]),
             PadControl(id: "X", pad: "X", action: "Jump / Reload", defaults: ["X", "R"]),
             PadControl(id: "Y", pad: "Y", action: "Enter / Exit Vehicle", defaults: ["Y", "F"]),
@@ -62,9 +62,10 @@ enum KeyBindings {
             PadControl(id: "LB", pad: "LB", action: "Weapon Wheel / Cover", defaults: ["Q"]),
             PadControl(id: "RB", pad: "RB", action: "Cover / Handbrake", defaults: ["E"]),
             PadControl(id: "LT", pad: "LT", action: "Aim / Brake", defaults: ["Z", "LCtrl", "RCtrl", "Mouse2"]),
-            PadControl(id: "RT", pad: "RT", action: "Fire / Gas", defaults: ["C", "LShift", "RShift", "Mouse1"]),
+            PadControl(id: "RT", pad: "RT", action: "Fire / Gas", defaults: ["C", "Mouse1"]),
         ]),
         (.move, [
+            PadControl(id: "Sprint", pad: "Sprint", action: "Sprint while moving", defaults: ["LShift", "RShift"]),
             PadControl(id: "MoveUp", pad: "LS ↑", action: "Forward", defaults: ["W"]),
             PadControl(id: "MoveDown", pad: "LS ↓", action: "Back", defaults: ["S"]),
             PadControl(id: "MoveLeft", pad: "LS ←", action: "Left", defaults: ["A"]),
@@ -89,12 +90,18 @@ enum KeyBindings {
     /// Keys of every control, from a stored `XH_KEY_MAP`.
     static func parse(_ spec: String) -> [String: [String]] {
         var map = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0.defaults) })
+        var explicitSprint = false
         for entry in spec.split(whereSeparator: { $0 == ";" || $0 == "," }) {
             let parts = entry.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             guard parts.count == 2,
                   let control = all.first(where: { $0.id.caseInsensitiveCompare(parts[0].trimmingCharacters(in: .whitespaces)) == .orderedSame })
             else { continue }
+            explicitSprint = explicitSprint || control.id == "Sprint"
             map[control.id] = parts[1].split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
+        if !explicitSprint {
+            let assigned = Set(map.filter { $0.key != "Sprint" }.values.flatMap { $0 }.map { $0.lowercased() })
+            map["Sprint"] = map["Sprint"]?.filter { !assigned.contains($0.lowercased()) }
         }
         return map
     }

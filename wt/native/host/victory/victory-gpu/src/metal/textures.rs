@@ -133,6 +133,8 @@ pub(crate) struct HostTexture {
     /// ([`HostTexture::alias`]): that texture, of which this one's Metal
     /// texture is a view in another format.
     source: Option<Arc<HostTexture>>,
+    /// A different GPU writer took over the address of this placed view.
+    placed_superseded: AtomicBool,
     /// Where the title's levels lie in its memory, start and end in
     /// bytes from the texture's start, by the title's level; the levels in
     /// the mip tail and all of a texture this cannot say it of are left out.
@@ -346,10 +348,6 @@ fn aliases() -> bool {
 /// The title's textures the host writes, by the start of their memory
 /// (the resource), and how many placed views became views of one.
 static WRITTEN: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
-/// Non-`host_only` textures written on the GPU (e.g. baked ped BC7/BC5
-/// decoration textures), keyed by title memory address so `View::Placed` aliases
-/// find the GPU-baked Metal texture instead of reading empty CPU memory.
-static WRITTEN_HOST: Mutex<BTreeMap<usize, std::sync::Weak<HostTexture>>> = Mutex::new(BTreeMap::new());
 pub(crate) static ALIASES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether a texture the host writes starts at `address` (a view placed
@@ -357,7 +355,7 @@ pub(crate) static ALIASES: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn host_written_at(address: u64) -> bool {
     aliases()
         && (lock(&WRITTEN).contains_key(&(address as usize))
-            || lock(&WRITTEN_HOST).get(&(address as usize)).and_then(|w| w.upgrade()).is_some_and(|t| !t.gone()))
+            || lock(&PLACED).writers.get(&address).and_then(|w| w.upgrade()).is_some_and(|t| !t.gone()))
 }
 
 const NOT_READABLE: &str = "its memory is not readable";
@@ -1037,7 +1035,22 @@ fn ensure_heap_residency<'a>(pool: &'a mut TextureHeapPool, host: &Host) -> Opti
     pool.residency.as_mut()
 }
 
-/// Allocates a `StorageModePrivate` + `MTLHazardTrackingMode::Untracked` texture
+// Availability queries enter the Metal driver. An exact fit is already the
+// earliest optimal heap, so no subsequent heap needs to be queried.
+fn best_fit_heap(size: usize, available: impl Iterator<Item = (usize, usize)>) -> Option<usize> {
+    let mut best = None;
+    for (idx, bytes) in available {
+        if bytes == size {
+            return Some(idx);
+        }
+        if bytes > size && best.is_none_or(|(_, prior)| bytes < prior) {
+            best = Some((idx, bytes));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+/// Allocates a tracked private texture
 /// from `TextureHeapPool`, returning `(texture, exact_bytes, heap_resident)`.
 fn alloc_from_heap(host: &Host, descriptor: &MTLTextureDescriptor) -> Option<(Retained<ProtocolObject<dyn MTLTexture>>, u64, bool)> {
     let sa = host.device.heapTextureSizeAndAlignWithDescriptor(descriptor);
@@ -1057,16 +1070,10 @@ fn alloc_from_heap(host: &Host, descriptor: &MTLTextureDescriptor) -> Option<(Re
     // Best-fit selection within the matching size bucket: pack new textures into
     // the fullest heap that fits so sparse heaps drain naturally to `usedSize() == 0`
     // and get returned to macOS by `trim_empty_heaps`.
-    let mut best: Option<(usize, usize)> = None;
-    for (idx, slot) in pool.heaps.iter().enumerate() {
-        if slot.bucket == bucket {
-            let avail = slot.heap.0.maxAvailableSizeWithAlignment(sa.align);
-            if avail >= sa.size && best.is_none_or(|(_, b)| avail < b) {
-                best = Some((idx, avail));
-            }
-        }
-    }
-    if let Some((idx, _)) = best
+    let available = pool.heaps.iter().enumerate()
+        .filter(|(_, slot)| slot.bucket == bucket)
+        .map(|(idx, slot)| (idx, slot.heap.0.maxAvailableSizeWithAlignment(sa.align)));
+    if let Some(idx) = best_fit_heap(sa.size, available)
         && let Some(tex) = pool.heaps[idx].heap.0.newTextureWithDescriptor(descriptor)
     {
         pool.heaps[idx].last_alloc_frame = frame;
@@ -1076,7 +1083,7 @@ fn alloc_from_heap(host: &Host, descriptor: &MTLTextureDescriptor) -> Option<(Re
     let hd = MTLHeapDescriptor::new();
     hd.setType(MTLHeapType::Automatic);
     hd.setStorageMode(MTLStorageMode::Private);
-    hd.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
+    hd.setHazardTrackingMode(MTLHazardTrackingMode::Tracked);
     hd.setSize(heap_size);
     let heap = Shared(host.device.newHeapWithDescriptor(&hd)?);
     let tex = heap.0.newTextureWithDescriptor(descriptor)?;
@@ -1480,7 +1487,9 @@ fn make_metal(host: &Host, l: &Lazy, host_only: bool) -> Result<(Retained<Protoc
     let mut usage = l.usage;
     let (texture, bytes, heap_resident) = if !host_only && texture_heap_on() {
         l.descriptor.setStorageMode(MTLStorageMode::Private);
-        l.descriptor.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
+        // Upload blits and material bakes can touch this allocation from
+        // different encoders even when explicit buffer fences are disabled.
+        l.descriptor.setHazardTrackingMode(MTLHazardTrackingMode::Tracked);
         if let Some(got) = alloc_from_heap(host, &l.descriptor) {
             got
         } else {
@@ -1898,6 +1907,7 @@ impl HostTexture {
             full_bytes,
             drawn: Default::default(),
             remake: std::sync::atomic::AtomicBool::new(false),
+            placed_superseded: AtomicBool::new(false),
             source: None,
             ranges: std::sync::OnceLock::new(),
             span: std::sync::OnceLock::new(),
@@ -1983,7 +1993,8 @@ impl HostTexture {
     /// over a texture the host writes: when the title released that one,
     /// or when a lazy alias's backing `source` has since been materialized.)
     pub(crate) fn remake(&self) -> bool {
-        self.remake.load(Relaxed)
+        self.placed_superseded.load(Acquire)
+            || (self.remake.load(Relaxed) && !self.is_host_written())
             || self.source.as_ref().is_some_and(|s| s.gone() || (self.made.get().is_none() && s.made().is_some()))
     }
 
@@ -2006,7 +2017,6 @@ impl HostTexture {
         // (A view in the narrow format of a texture widened for atomics is
         // that texture: `atomic_textures`.)
         let format = if super::atomic_textures::same(format.metal, source.format.metal) { source.format } else { format };
-        let same_size = format::texel_bytes(format.metal).is_some() && format::texel_bytes(format.metal) == format::texel_bytes(source.format.metal);
         let req_count = u32::from(desc.depth_or_array_size).max(1);
         let shape_ok = match (source.kind, desc.dimension) {
             (MTLTextureType::Type2D, TEXTURE_2D) => req_count == 1 && source.slices == 1 && source.depth == 1,
@@ -2016,7 +2026,7 @@ impl HostTexture {
         };
         let host_written = source.host_only || source.is_host_written();
         let class_ok = format.class == source.format.class && matches!(source.format.class, Class::Color | Class::Block);
-        let format_ok = format.metal == source.format.metal || (same_size && source.pixel_format_view);
+        let format_ok = placed_format_compatible(format.metal, source.format.metal, source.pixel_format_view);
         let expected_w = (desc.width >> source.skip).max(1);
         let expected_h = (desc.height.max(1) >> source.skip).max(1);
         if !host_written
@@ -2093,6 +2103,7 @@ impl HostTexture {
             full_bytes: 0,
             drawn: Default::default(),
             remake: std::sync::atomic::AtomicBool::new(false),
+            placed_superseded: AtomicBool::new(false),
             source: Some(source.clone()),
             ranges: std::sync::OnceLock::new(),
             span: std::sync::OnceLock::new(),
@@ -2196,7 +2207,7 @@ impl HostTexture {
     /// `EVICTING_BYTES` immediately so the same frame does not over-evict while
     /// the Metal allocation waits in `GRAVEYARD`/`residency.leaving` for GPU completion.
     pub(crate) fn mark_evicted(&self) -> u64 {
-        if self.host_only || self.source.is_some() {
+        if self.is_host_written() || self.source.is_some() {
             return 0;
         }
         if !self.evicted.swap(true, Relaxed) {
@@ -2244,7 +2255,7 @@ impl HostTexture {
     /// [`by_use`]: a demoted texture is to be made again at the cap,
     /// whatever the budget says when it is made (the caller gave it room).
     pub(crate) fn promote(&self) -> bool {
-        if !self.demoted || self.remake.load(Relaxed) || self.evicted.load(Relaxed) {
+        if !self.demoted || self.is_host_written() || self.remake.load(Relaxed) || self.evicted.load(Relaxed) {
             return false;
         }
         if let Some(demoted) = lock(&DEMOTED).as_mut() {
@@ -2282,18 +2293,17 @@ impl HostTexture {
     /// The host wrote the texture: title memory is not its source any more.
     pub(crate) fn host_wrote(&self) {
         self.resident_from.store(0, Relaxed);
-        kept_events::named(self);
+        if !self.host_wrote_flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.stale_flag.store(false, Relaxed);
+            self.mip_arrived.store(false, Relaxed);
+            self.state().host_wrote = true;
+        }
         if !self.host_only && self.memory != 0 && aliases()
             && let Some(weak) = self.me.get()
         {
-            lock(&WRITTEN_HOST).insert(self.memory, weak.clone());
+            lock(&PLACED).record_writer(self.memory as u64, weak);
         }
-        if self.host_wrote_flag.swap(true, Relaxed) {
-            return;
-        }
-        self.stale_flag.store(false, Relaxed);
-        self.mip_arrived.store(false, Relaxed);
-        self.state().host_wrote = true;
+        kept_events::named(self);
     }
 
     /// Marks the real `Depth16Unorm` backing texture as ahead of its lazy R16
@@ -3694,10 +3704,52 @@ pub(crate) fn of(host: &Host, resource: This) -> Option<Arc<HostTexture>> {
     }
 }
 
+fn placed_format_compatible(view: MTLPixelFormat, backing: MTLPixelFormat, pixel_format_view: bool) -> bool {
+    view == backing || (pixel_format_view
+        && super::heaps::block_family(view) == super::heaps::block_family(backing)
+        && format::texel_bytes(view).is_some_and(|bytes| Some(bytes) == format::texel_bytes(backing)))
+}
+
 /// Host textures of textures the title placed in memory itself and views
 /// without a resource object, by address and description (the words of the
 /// description but its filler, as `resource::texture_at` keys them).
-static PLACED: Mutex<Option<HashMap<(u64, [u32; 14]), Option<Arc<HostTexture>>>>> = Mutex::new(None);
+struct PlacedCache {
+    views: BTreeMap<(u64, [u32; 14]), Option<Arc<HostTexture>>>,
+    writers: BTreeMap<u64, std::sync::Weak<HostTexture>>,
+}
+
+static PLACED: Mutex<PlacedCache> = Mutex::new(PlacedCache { views: BTreeMap::new(), writers: BTreeMap::new() });
+
+impl PlacedCache {
+    fn current(&self, key: &(u64, [u32; 14])) -> Option<&Option<Arc<HostTexture>>> {
+        self.views.get(key).filter(|view| !view.as_ref().is_some_and(|t| t.remake() || t.is_evicted()))
+    }
+
+    fn record_writer(&mut self, address: u64, writer: &std::sync::Weak<HostTexture>) {
+        if self.writers.get(&address).is_some_and(|old| old.ptr_eq(writer)) {
+            return;
+        }
+        self.writers.insert(address, writer.clone());
+        // Cached failures must be retried too. Notify heap entries still holding
+        // the previous backing, but keep a placed texture that is itself the writer.
+        self.retire_views(address, |view| !view.is_some_and(|t| Arc::as_ptr(t) == writer.as_ptr()));
+    }
+
+    fn retire_views(&mut self, address: u64, retire: impl Fn(Option<&Arc<HostTexture>>) -> bool) {
+        let range = (address, [0; 14])..=(address, [u32::MAX; 14]);
+        let retired: Vec<_> = self.views.range(range)
+            .filter(|(_, view)| retire(view.as_ref()))
+            .map(|(key, _)| *key)
+            .collect();
+        PLACED_FREED.fetch_add(retired.len() as u64, Relaxed);
+        for key in retired {
+            if let Some(Some(old)) = self.views.remove(&key) {
+                old.placed_superseded.store(true, Release);
+                kept_events::named(&old);
+            }
+        }
+    }
+}
 
 /// The host texture of a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
@@ -3709,57 +3761,55 @@ pub(crate) fn placed(host: &Host, address: u64, desc: &[u32; 14]) -> Option<Arc<
     const _: () = assert!(size_of::<ResourceDesc>() == 56);
     let mut key = *desc;
     (key[1], key[13]) = (0, 0);
-    if let Some(found) = lock(&PLACED).as_ref().and_then(|t| t.get(&(address, key)))
-        && !found.as_ref().is_some_and(|t| t.remake() || t.is_evicted())
-    {
-        return found.clone();
-    }
     // SAFETY: fourteen words are a resource description.
     let description = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    // (Placed at the start of a texture the host writes: a view of it.)
-    let source = if aliases() {
-        lock(&WRITTEN)
-            .get(&(address as usize))
-            .copied()
-            .and_then(|resource| of(host, resource as This))
-            .or_else(|| lock(&WRITTEN_HOST).get(&(address as usize)).and_then(|w| w.upgrade()).filter(|t| !t.gone()))
-    } else {
-        None
-    };
-    let alias = source.and_then(|source| autoreleasepool(|_| HostTexture::alias(&source, &description, address as usize)));
-    let made = match alias.map_or_else(|| autoreleasepool(|_| HostTexture::make(host, &description, address as usize)), Ok) {
-        Ok(texture) => Some(Arc::new(texture)),
-        Err(why) if why == NOT_RESIDENT => {
-            // Not remembered: asked again when a slot that names it is next
-            // looked at (and the one to be made again, if there was one, goes).
-            if let Some(placed) = lock(&PLACED).as_mut() {
-                placed.remove(&(address, key));
+    loop {
+        let writer = {
+            let cache = lock(&PLACED);
+            if let Some(found) = cache.current(&(address, key)) {
+                return found.clone();
             }
-            NOT_RESIDENT_LOOKS.fetch_add(1, Relaxed);
-            WAITS.with(|w| w.set(true));
-            return None;
-        }
-        Err(why) => {
-            REFUSALS.fetch_add(1, Relaxed);
-            tracing::warn!(format = description.format, name = format::name(description.format), width = description.width, height = description.height, why, "no host texture for a texture placed in memory");
-            None
-        }
-    };
-    let made = {
-        let mut placed = lock(&PLACED);
-        let placed = placed.get_or_insert_with(HashMap::new);
-        match placed.get(&(address, key)) {
-            Some(there) if !there.as_ref().is_some_and(|t| t.remake() || t.is_evicted()) => there.clone(),
-            _ => {
-                placed.insert((address, key), made.clone());
-                made
+            cache.writers.get(&address).cloned()
+        };
+        let alias = |source: Arc<HostTexture>| autoreleasepool(|_| HostTexture::alias(&source, &description, address as usize));
+        let baked = writer.as_ref().and_then(|w| w.upgrade()).filter(|t| !t.gone());
+        let view = baked.and_then(alias).or_else(|| {
+            if !aliases() {
+                return None;
             }
+            let resource = lock(&WRITTEN).get(&(address as usize)).copied()?;
+            alias(of(host, resource as This)?)
+        });
+        let made = view.map_or_else(|| autoreleasepool(|_| HostTexture::make(host, &description, address as usize)), Ok);
+        let mut cache = lock(&PLACED);
+        // A GPU write may have landed while making the view outside the lock.
+        if cache.writers.get(&address).map(|w| w.as_ptr()) != writer.as_ref().map(|w| w.as_ptr()) {
+            continue;
         }
-    };
-    if let Some(texture) = &made {
-        let _ = texture.me.set(Arc::downgrade(texture));
+        if let Some(found) = cache.current(&(address, key)) {
+            return found.clone();
+        }
+        let texture = match made {
+            Ok(texture) => {
+                let texture = Arc::new(texture);
+                let _ = texture.me.set(Arc::downgrade(&texture));
+                Some(texture)
+            }
+            Err(NOT_RESIDENT) => {
+                cache.views.remove(&(address, key));
+                NOT_RESIDENT_LOOKS.fetch_add(1, Relaxed);
+                WAITS.with(|w| w.set(true));
+                return None;
+            }
+            Err(why) => {
+                REFUSALS.fetch_add(1, Relaxed);
+                tracing::warn!(format = description.format, name = format::name(description.format), width = description.width, height = description.height, why, "no host texture for a texture placed in memory");
+                None
+            }
+        };
+        cache.views.insert((address, key), texture.clone());
+        return texture;
     }
-    made
 }
 
 /// Released textures something still held when the title released them (a
@@ -3787,8 +3837,9 @@ pub(crate) fn sweep_placed(frame: u32) {
     // (Under pressure ([`pressure_idle`]): the idle time is short.)
     let idle = if idle != 0 && pressure_idle() != 0 && pressed() { idle.min(pressure_idle()) } else { idle };
     {
-        let mut placed = lock(&PLACED);
-        let Some(placed) = placed.as_mut() else { return };
+        let mut cache = lock(&PLACED);
+        cache.writers.retain(|_, w| w.strong_count() > 0);
+        let placed = &mut cache.views;
         if idle != 0 {
             let before = placed.len();
             placed.retain(|_, texture| match texture {
@@ -3810,7 +3861,9 @@ pub(crate) fn sweep_placed(frame: u32) {
 /// their `Arc<HostTexture>` drops (and reclaims VRAM + `FILLED_LIVE_BYTES`)
 /// as soon as `heaps::GRAVEYARD` and `residency.leaving` drain after GPU completion.
 pub(crate) fn sweep_evicted() {
-    if let Some(placed) = lock(&PLACED).as_mut() {
+    {
+        let mut cache = lock(&PLACED);
+        let placed = &mut cache.views;
         let before = placed.len();
         placed.retain(|_, texture| !texture.as_ref().is_some_and(|t| t.is_evicted()));
         PLACED_FREED.fetch_add((before - placed.len()) as u64, Relaxed);
@@ -3898,15 +3951,14 @@ pub(crate) fn released(resource: usize) {
             let (s, e) = texture.memory_range();
             xenora_host::services::memory::zeros::unwatch(s, e - s);
         }
-        if texture.host_only
-            && let Some(placed) = lock(&PLACED).as_mut()
-        {
-            let before = placed.len();
-            placed.retain(|_, t| !t.as_ref().is_some_and(|a| a.source.as_ref().is_some_and(|s| s.gone())));
-            if placed.len() < before {
-                PLACED_FREED.fetch_add((before - placed.len()) as u64, Relaxed);
-                PLACED_LIVE.store(placed.values().flatten().count() as u64, Relaxed);
+        if texture.host_only || texture.is_host_written() {
+            let mut cache = lock(&PLACED);
+            if cache.writers.get(&(texture.memory as u64)).is_some_and(|w| w.as_ptr() == Arc::as_ptr(texture)) {
+                cache.writers.remove(&(texture.memory as u64));
             }
+            cache.retire_views(texture.memory as u64, |view| {
+                view.is_some_and(|t| t.source.as_ref().is_some_and(|source| Arc::ptr_eq(source, texture)))
+            });
         }
         if Arc::strong_count(texture) > 1 {
             HELD_AFTER_RELEASE.fetch_add(1, Relaxed);
@@ -4281,8 +4333,8 @@ pub(crate) fn owner_ranges() -> Vec<(u8, usize, usize)> {
     if let Some(m) = lock(&TEXTURES).as_ref() {
         list.extend(m.values().map(|t| (false, t.clone())));
     }
-    if let Some(m) = lock(&PLACED).as_ref() {
-        list.extend(m.values().flatten().map(|t| (true, t.clone())));
+    {
+        list.extend(lock(&PLACED).views.values().flatten().map(|t| (true, t.clone())));
     }
     // (The tables' locks are not held while layouts are worked out and the
     // memory manager is asked.)
@@ -4610,6 +4662,16 @@ mod tests {
     use crate::metal::test_host;
 
     #[test]
+    fn heap_search_preserves_best_fit_and_stops_at_first_exact_match() {
+        let mut probes = 0;
+        let available = [4, 12, 8, 8, 16].into_iter().enumerate().inspect(|_| probes += 1);
+        assert_eq!(best_fit_heap(8, available), Some(2));
+        assert_eq!(probes, 3);
+        assert_eq!(best_fit_heap(7, [4, 12, 8, 8, 16].into_iter().enumerate()), Some(2));
+        assert_eq!(best_fit_heap(17, [4, 12, 8].into_iter().enumerate()), None);
+    }
+
+    #[test]
     fn host_only_textures_are_described_until_first_use_and_made_once() {
         let Some(host) = test_host() else { return };
         // A render target: a description only, no Metal allocation.
@@ -4775,6 +4837,70 @@ mod tests {
         });
         let texels = read_texels(host, &texture.texture(), 0, 0, (10, 10), (2, 1), 4).unwrap();
         assert_eq!(texels, [255, 128, 64, 255, 255, 128, 64, 255]);
+    }
+
+    #[test]
+    fn placed_material_views_keep_bc_color_and_normal_blocks_separate() {
+        use MTLPixelFormat as P;
+        assert!(placed_format_compatible(P::BC7_RGBAUnorm_sRGB, P::BC7_RGBAUnorm, true));
+        assert!(placed_format_compatible(P::BC5_RGUnorm, P::BC5_RGUnorm, false));
+        assert!(!placed_format_compatible(P::BC7_RGBAUnorm_sRGB, P::BC7_RGBAUnorm, false));
+        assert!(!placed_format_compatible(P::BC7_RGBAUnorm, P::BC5_RGUnorm, true));
+        assert!(!placed_format_compatible(P::BC5_RGUnorm, P::BC7_RGBAUnorm, true));
+    }
+
+    #[test]
+    fn first_gpu_writer_retries_only_placed_descriptions_at_its_address() {
+        let mut cache = PlacedCache { views: BTreeMap::new(), writers: BTreeMap::new() };
+        let writer = std::sync::Weak::new();
+        for address in [11, 12, 13] {
+            for description in [[0; 14], [u32::MAX; 14]] {
+                cache.views.insert((address, description), None);
+            }
+        }
+        cache.record_writer(12, &writer);
+        assert_eq!(cache.views.keys().map(|k| k.0).collect::<Vec<_>>(), [11, 11, 13, 13]);
+        cache.views.insert((12, [0; 14]), None);
+        cache.record_writer(12, &writer);
+        assert!(cache.views.contains_key(&(12, [0; 14])), "the same writer should reuse the cache");
+    }
+
+    #[test]
+    fn placed_view_tracks_baked_texture_across_two_writers() {
+        let Some(host) = test_host() else { return };
+        struct ResetAliases(Option<bool>);
+        impl Drop for ResetAliases {
+            fn drop(&mut self) { TEST_ALIASES.with(|c| c.set(self.0)); }
+        }
+        let _reset = ResetAliases(TEST_ALIASES.with(|c| c.replace(Some(true))));
+        // R8, 64x64, one mip. Set the padding words explicitly.
+        let words = [TEXTURE_2D, 0, 0, 0, 64, 0, 64, 1 | (1 << 16), 61, 1, 0, 0, 0, 0];
+        let d = desc(61, 64, 64, 1, 0);
+        let size = crate::resource::texture_layout(&d).unwrap().size as usize;
+        let mut memory = vec![0x22; size];
+        let address = memory.as_ptr() as usize;
+        let mut view = placed(host, address as u64, &words).unwrap();
+        assert!(!view.is_alias());
+        let mut resources = Vec::new();
+        for value in [0xee, 0x77] {
+            memory.fill(value);
+            let resource = crate::resource::test_texture_at(d, address);
+            resources.push(resource);
+            let writer = of(host, resource).unwrap();
+            writer.upload().unwrap();
+            assert_eq!(read_texels(host, writer.texture(), 0, 0, (0, 0), (1, 1), 1).unwrap(), [value]);
+            writer.remake.store(true, Relaxed); // A streaming upgrade was pending before the bake.
+            writer.host_wrote();
+            assert!(!writer.remake());
+            assert!(view.remake());
+            memory.fill(0x11); // Guest bytes no longer represent the GPU backing.
+            view = placed(host, address as u64, &words).unwrap();
+            assert_eq!(view.source_key(), Some(Arc::as_ptr(&writer) as usize));
+            assert_eq!(read_texels(host, view.texture(), 0, 0, (0, 0), (1, 1), 1).unwrap(), [value]);
+            writer.host_wrote();
+            assert!(Arc::ptr_eq(&view, &placed(host, address as u64, &words).unwrap()));
+        }
+        for resource in resources { released(resource as usize); }
     }
 
     #[test]
@@ -5139,6 +5265,8 @@ mod tests {
         let t1 = HostTexture::make(host, &filled_desc, 0).expect("heap-backed filled texture");
         assert!(TEX_HEAP_ALLOCS.load(Relaxed) > before_allocs, "title-filled texture should sub-allocate from TextureHeapPool");
         let heap = objc2_metal::MTLResource::heap(&*t1.texture().0).expect("MTLTexture <= 512 KiB should be backed by an MTLHeap");
+        assert_eq!(heap.hazardTrackingMode(), MTLHazardTrackingMode::Tracked);
+        assert_eq!(objc2_metal::MTLResource::hazardTrackingMode(&*t1.texture().0), MTLHazardTrackingMode::Tracked);
         assert!(heap.size() <= (8 << 20), "size-classed heap must be <= 8 MiB, got {}", heap.size());
         assert_eq!(objc2_metal::MTLResource::storageMode(&*t1.texture().0), MTLStorageMode::Private);
         assert!(t1.allocated_bytes() > 0, "heap-backed texture must account exact sub-allocated bytes");

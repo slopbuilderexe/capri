@@ -29,7 +29,7 @@ use super::exec::Run;
 use super::heaps::{self, Use};
 use super::record::DrawCall;
 use super::rt_accel;
-use super::rt_common::{buffer, is_depth, is_sint, is_stencil, is_uint, peek, texture};
+use super::rt_common::{buffer, is_depth, is_sint, is_uint, stencil_in_x, peek, texture};
 use super::{Buffer, Host, Texture};
 
 pub(super) const HASH: &str = "559d9f0184e15fe3";
@@ -261,7 +261,7 @@ struct Bound<'a> {
 
 /// Sets the kernel and everything it reads and writes on `encoder`.
 fn encode(encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>, kernels: &Kernels, bound: &Bound<'_>) {
-    let args = Args { stencil_in_x: u32::from(is_stencil(bound.textures[8].pixelFormat())), pad: [0; 3] };
+    let args = Args { stencil_in_x: u32::from(stencil_in_x(bound.textures[8].pixelFormat(), bound.textures[8].swizzle())), pad: [0; 3] };
     encoder.setComputePipelineState(&kernels.variants[usize::from(is_depth(bound.textures[7].pixelFormat()))]);
     // SAFETY: every buffer is bound at an offset inside it; the arguments are copied.
     unsafe {

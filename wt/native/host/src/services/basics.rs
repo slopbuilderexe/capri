@@ -56,8 +56,14 @@ struct Paced {
     shown_start: i64,
 }
 
+static PACE: std::sync::OnceLock<Option<(i64, i64)>> = std::sync::OnceLock::new();
+
+/// Select the monotonic clock before guest startup when the display handles pacing.
+pub fn use_realtime_title_clock() {
+    let _ = PACE.set(None);
+}
+
 fn pace() -> Option<(i64, i64)> {
-    static PACE: std::sync::OnceLock<Option<(i64, i64)>> = std::sync::OnceLock::new();
     *PACE.get_or_init(|| {
         let ms = std::env::var("XH_CLOCK_PACE_MS").ok()?.trim().parse::<i64>().ok().filter(|&ms| ms > 0)?;
         let floor = std::env::var("XH_CLOCK_FLOOR").ok().and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(25).clamp(1, 100);

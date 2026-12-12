@@ -312,7 +312,7 @@ struct SettingsView: View {
 
             HStack(spacing: 8) {
                 envControl(for: def)
-                    .disabled(locked)
+                    .disabled(locked || (def.key == DisplayInfo.MetalFXProfile.key && appState.envValue(for: "XH_GPU_UPSCALER") != "metalfx"))
                     .opacity(locked ? 0.55 : 1.0)
 
                 Group {
@@ -370,6 +370,7 @@ struct SettingsView: View {
 
         case .slider(let minVal, let maxVal, let step, let unit, let isInt):
             let numeric = Double(current) ?? Double(def.recommendedValue) ?? minVal
+            let precision = step < 0.1 ? 2 : 1
             HStack(spacing: 8) {
                 Slider(
                     value: Binding(
@@ -378,7 +379,7 @@ struct SettingsView: View {
                             if isInt {
                                 appState.setEnvValue(String(Int(round(newVal))), for: def.key)
                             } else {
-                                appState.setEnvValue(String(format: "%.1f", newVal), for: def.key)
+                                appState.setEnvValue(String(format: "%.*f", locale: Locale(identifier: "en_US_POSIX"), precision, newVal), for: def.key)
                             }
                         }
                     ),
@@ -387,7 +388,7 @@ struct SettingsView: View {
                 )
                 .frame(width: 120)
 
-                Text(isInt ? "\(Int(round(numeric)))\(unit.isEmpty ? "" : " \(unit)")" : String(format: "%.1f%@", numeric, unit))
+                Text(isInt ? "\(Int(round(numeric)))\(unit.isEmpty ? "" : " \(unit)")" : String(format: "%.*f%@", precision, numeric, unit))
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.9))
                     .frame(width: 68, alignment: .trailing)
@@ -409,7 +410,7 @@ struct SettingsView: View {
                     step: 0.01
                 )
                 .frame(width: 120)
-                .disabled(native || plan.maxScale <= 0.25)
+                .disabled(native || DisplayInfo.MetalFXProfile.active(in: appState.config.envValues) != .custom || plan.maxScale <= 0.25)
                 .opacity(native ? 0.45 : 1.0)
 
                 Text("\(Int((scale * 100).rounded()))% · \(inside.width)x\(inside.height)")
@@ -430,14 +431,13 @@ struct SettingsView: View {
         }
     }
 
-    private var shaderStateIsPrepared: Bool { appState.shaderState.isPrepared }
 
     private var shaderStateText: String {
         switch appState.shaderState {
         case .prepared(let date):
             return "Prepared on \(date.formatted(date: .abbreviated, time: .shortened)) for the runtime in use."
         case .partly(let date):
-            return "Partly prepared on \(date.formatted(date: .abbreviated, time: .shortened)): the pass was stopped before its end. Prepare Again does the rest."
+            return "Partly prepared on \(date.formatted(date: .abbreviated, time: .shortened)). Play checks outstanding pipelines."
         case .otherRuntime:
             return "Prepared for another version of the runtime; this version may make them anew."
         case .notPrepared:
@@ -615,13 +615,13 @@ struct SettingsView: View {
                         Text(shaderStateText)
                             .font(.system(size: 11.5))
                             .foregroundStyle(.white.opacity(0.6))
-                        Text("Capri runs the opening of the game unseen and unheard for about \(ShaderWarmupService.defaultSeconds / 60) minutes, so its shaders are compiled before you play. Kept in ShaderCache in the data folder.")
+                        Text("Play checks new and changed pipelines and retries failures. Use a full pass here to recheck every description.")
                             .font(.system(size: 11))
                             .foregroundStyle(.white.opacity(0.5))
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
-                    Button(shaderStateIsPrepared ? "Prepare Again" : "Prepare Now") { appState.startWarmup() }
+                    Button("Run Full Preparation") { appState.startWarmup() }
                         .buttonStyle(GlassActionButtonStyle(tint: CapriPalette.amber))
                         .disabled(appState.validationReport?.isPlayable != true || appState.warmup != nil || appState.isLaunching)
                 }

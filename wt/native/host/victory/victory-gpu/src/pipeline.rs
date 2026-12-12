@@ -60,6 +60,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    #[cfg(target_os = "macos")]
+    pub(crate) digest: blake3::Hash,
     container: Bytes,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
@@ -157,6 +159,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                #[cfg(target_os = "macos")]
+                digest: full,
                 container: Bytes::of(bytes),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
@@ -682,6 +686,8 @@ fn hand_out(
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
+    #[cfg(target_os = "macos")]
+    crate::metal::catalog::note(&pipeline.metal.description, &pipeline.shaders);
     // xhost: its stages are translated by a worker from now on.
     #[cfg(target_os = "macos")]
     if let Some(host) = crate::metal::host() {

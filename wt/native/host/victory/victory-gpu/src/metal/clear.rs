@@ -17,7 +17,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLCommandBuffer, MTLCommandEncoder, MTLCompareFunction, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
+    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCompareFunction, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
     MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
     MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLScissorRect, MTLStencilDescriptor, MTLStencilOperation,
     MTLStoreAction, MTLViewport,
@@ -33,7 +33,7 @@ const SHADERS: &str = r#"
 using namespace metal;
 
 struct ClearParameters {
-    float4 color;
+    uint4 color;
     float depth;
 };
 
@@ -50,22 +50,75 @@ vertex ClearCorner xh_clear_vertex(uint id [[vertex_id]], constant ClearParamete
 }
 
 fragment float4 xh_clear_float(constant ClearParameters &parameters [[buffer(0)]]) {
-    return parameters.color;
+    return as_type<float4>(parameters.color);
 }
 fragment uint4 xh_clear_uint(constant ClearParameters &parameters [[buffer(0)]]) {
-    return uint4(parameters.color);
+    return parameters.color;
 }
 fragment int4 xh_clear_sint(constant ClearParameters &parameters [[buffer(0)]]) {
-    return int4(parameters.color);
+    return as_type<int4>(parameters.color);
 }
 "#;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Parameters {
-    color: [f32; 4],
+    color: [u32; 4],
     depth: f32,
     _pad: [f32; 3],
+}
+
+// D3D clear colors arrive as floats even for integer render targets. Encode once
+// at the destination precision; in particular +infinity is the far-depth sentinel.
+fn color_words(format: MTLPixelFormat, color: [f32; 4]) -> [u32; 4] {
+    use MTLPixelFormat as P;
+    match format {
+        P::R32Uint | P::RG32Uint | P::RGBA32Uint => color.map(|x| x as u32),
+        P::R16Uint | P::RG16Uint | P::RGBA16Uint => color.map(|x| u32::from(x as u16)),
+        P::R8Uint | P::RG8Uint | P::RGBA8Uint => color.map(|x| u32::from(x as u8)),
+        P::RGB10A2Uint => std::array::from_fn(|i| (color[i] as u32).min(if i == 3 { 3 } else { 1023 })),
+        P::R32Sint | P::RG32Sint | P::RGBA32Sint => color.map(|x| x as i32 as u32),
+        P::R16Sint | P::RG16Sint | P::RGBA16Sint => color.map(|x| i32::from(x as i16) as u32),
+        P::R8Sint | P::RG8Sint | P::RGBA8Sint => color.map(|x| i32::from(x as i8) as u32),
+        _ => color.map(f32::to_bits),
+    }
+}
+
+pub(super) fn load_color(format: MTLPixelFormat, color: [f32; 4]) -> MTLClearColor {
+    let [red, green, blue, alpha] = if format::signed(format) {
+        color_words(format, color).map(|x| f64::from(x as i32))
+    } else if format::integer(format) {
+        color_words(format, color).map(f64::from)
+    } else {
+        color.map(f64::from)
+    };
+    MTLClearColor { red, green, blue, alpha }
+}
+
+/// A Metal clear descriptor can lose the low bits of UINT_MAX if the driver
+/// narrows it to float. Only these saturated 32-bit channels need a typed draw.
+pub(super) fn needs_uint_draw(format: MTLPixelFormat, color: [f32; 4]) -> bool {
+    let channels = match format {
+        MTLPixelFormat::R32Uint => 1,
+        MTLPixelFormat::RG32Uint => 2,
+        MTLPixelFormat::RGBA32Uint => 4,
+        _ => return false,
+    };
+    color[..channels].iter().any(|&v| v >= u32::MAX as f32)
+}
+
+#[cfg(test)]
+#[test]
+fn clear_values_follow_attachment_precision() {
+    let c = [f32::INFINITY, -1.0, f32::NAN, 3.75];
+    assert_eq!(color_words(MTLPixelFormat::R32Uint, c), [u32::MAX, 0, 0, 3]);
+    assert!(needs_uint_draw(MTLPixelFormat::R32Uint, c));
+    assert!(!needs_uint_draw(MTLPixelFormat::R32Uint, [0.0, f32::INFINITY, 0.0, 0.0]));
+    assert!(!needs_uint_draw(MTLPixelFormat::R16Uint, c));
+    assert_eq!(load_color(MTLPixelFormat::R32Uint, c).red, 4294967295.0);
+    assert_eq!(color_words(MTLPixelFormat::RGB10A2Uint, c), [1023, 0, 0, 3]);
+    assert_eq!(load_color(MTLPixelFormat::R16Sint, c).green, -1.0);
+    assert!(load_color(MTLPixelFormat::R32Float, c).red.is_infinite());
 }
 
 type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
@@ -202,7 +255,7 @@ pub(crate) fn color(host: &Host, commands: &ProtocolObject<dyn MTLCommandBuffer>
         return false;
     };
     encoder.setRenderPipelineState(&pipeline);
-    draw(&encoder, target.size(), Parameters { color, depth: 0.0, _pad: [0.0; 3] }, rects);
+    draw(&encoder, target.size(), Parameters { color: color_words(target.format, color), depth: 0.0, _pad: [0.0; 3] }, rects);
     encoder.endEncoding();
     true
 }
@@ -244,7 +297,7 @@ pub(crate) fn depth(
     encoder.setRenderPipelineState(&pipeline);
     encoder.setDepthStencilState(Some(state));
     encoder.setStencilReferenceValue(u32::from(stencil));
-    draw(&encoder, target.size(), Parameters { color: [0.0; 4], depth: depth.clamp(0.0, 1.0), _pad: [0.0; 3] }, rects);
+    draw(&encoder, target.size(), Parameters { color: [0; 4], depth: depth.clamp(0.0, 1.0), _pad: [0.0; 3] }, rects);
     encoder.endEncoding();
     true
 }

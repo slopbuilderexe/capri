@@ -127,7 +127,7 @@ mod tests {
     /// (weight ww = 1, the others 0): `history` = t366 = (9 << 8) | 128 everywhere (valid: n = 9,
     /// hv = (128 * 0.003921569)^2 = 0.25196466) or 0 everywhere (count 0: sum 0, unusable).
     /// Store: (min(15, trunc(cnt + 0.5)) << 8) | hitA << 13 | trunc(255 sqrt(vis) + 0.5).
-    fn run(bit29: bool, history: bool, dw57: u32) -> (Vec<u32>, Vec<u32>) {
+    fn run(bit29: bool, history: bool, dw57: u32, has_leak_scene: bool) -> (Vec<u32>, Vec<u32>) {
         let host = crate::metal::test_host().expect("a Metal device");
         let kernels = kernels(host).expect("the kernel");
 
@@ -186,7 +186,7 @@ mod tests {
 
         let args = Args {
             b16: 288, b32: 16, b362: 16, b31: 16, f31: 0, b33: 256, b13: 2048, b347: 68, n340: 1, b351: 32, b17: 512,
-            b10: 340, n355: 1, n356: 1, nheap: 0, stencil_in_x: 0, b18: 48, pad: [0; 3],
+            b10: 340, n355: 1, n356: 1, nheap: 0, stencil_in_x: 0, b18: 48, has_leak_scene: u32::from(has_leak_scene), pad: [0; 2],
         };
         let bound = Bound {
             tlases: [&t_main, &t_main],
@@ -235,6 +235,14 @@ mod tests {
         failures
     }
 
+    #[test]
+    fn upsample_writes_new_visibility_when_the_leak_scene_is_missing() {
+        if crate::metal::test_host().is_none() { return; }
+        let (texels, counts) = run(true, false, 0, false);
+        assert!(texels.iter().all(|&word| word == 0x1ff));
+        assert_eq!(&counts[16..19], &[0, 0, 0]);
+    }
+
     /// No history (t366 = 0: every texel's history unusable), b33 dw57 = 0.
     ///
     /// Tile bit 29 set. Lane 0 (vis 0, hitA 1, cap 1), all four texels (0..1, 0..1):
@@ -260,7 +268,7 @@ mod tests {
         if crate::metal::test_host().is_none() {
             return;
         }
-        let (texels, counted) = run(true, false, 0);
+        let (texels, counted) = run(true, false, 0, true);
         let mut failures = check(
             &texels,
             &counted,
@@ -271,7 +279,7 @@ mod tests {
             },
             [16, 16, 16, 0, 16, 0, 0, 0, 0, 0, 64, 0, 0, 1, 47, 64, 16, 1, 4],
         );
-        let (texels, counted) = run(false, false, 0);
+        let (texels, counted) = run(false, false, 0, true);
         failures.extend(check(&texels, &counted, |_, _| 0x1ff, [16, 16, 16, 0, 16, 0, 0, 0, 0, 0, 64, 0, 0, 1, 47, 64, 0, 0, 0]));
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
@@ -300,7 +308,7 @@ mod tests {
         let lane0 = |hx: usize, hy: usize| hx < 2 && hy < 2;
         let traced = |hx: usize, hy: usize| hx % 2 == 0 && hy % 2 == 0;
         let copied = |hx: usize, hy: usize| if lane0(hx, hy) { 0x2980 } else { 0x980 };
-        let (texels, counted) = run(true, true, 0);
+        let (texels, counted) = run(true, true, 0, true);
         let mut failures = check(
             &texels,
             &counted,
@@ -311,7 +319,7 @@ mod tests {
             },
             [16, 16, 16, 0, 16, 0, 0, 0, 0, 0, 64, 16, 48, 0, 0, 0, 16, 1, 4],
         );
-        let (texels, counted) = run(true, true, 2);
+        let (texels, counted) = run(true, true, 2, true);
         failures.extend(check(
             &texels,
             &counted,
@@ -322,7 +330,7 @@ mod tests {
             },
             [16, 16, 16, 0, 16, 0, 0, 0, 0, 16, 64, 16, 48, 0, 0, 0, 16, 1, 4],
         ));
-        let (texels, counted) = run(false, true, 2);
+        let (texels, counted) = run(false, true, 2, true);
         failures.extend(check(
             &texels,
             &counted,

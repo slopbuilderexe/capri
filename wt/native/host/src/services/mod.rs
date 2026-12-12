@@ -65,6 +65,7 @@ macro_rules! reg {
 }
 
 mod basics;
+pub use basics::use_realtime_title_clock;
 pub mod crt_core;
 pub mod crt_stdio;
 pub mod file;

@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 
 /// The game's prepared shaders: where they are kept, and whether they were prepared for
 /// the runtime in use.
@@ -26,6 +27,7 @@ enum ShaderStore {
         var runtime: String
         var finished: Bool
         var fullWarmup: Bool?
+        var catalogBytes: Int?
         /// How many times the game was started for it (absent in markers of earlier builds).
         var passes: Int?
         /// Passes the game ended by itself, and what the last such ending was.
@@ -60,18 +62,20 @@ enum ShaderStore {
 
     private static var markerURL: URL { CapriData.shaderCacheURL.appendingPathComponent("capri-warmup.json") }
 
-    static func marker() -> Marker? {
+    static func marker(in catalog: URL? = nil) -> Marker? {
+        let markerURL = catalog?.appendingPathComponent("prepared.json") ?? Self.markerURL
         guard let data = try? Data(contentsOf: markerURL) else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return try? decoder.decode(Marker.self, from: data)
     }
 
-    static func write(_ marker: Marker) {
+    static func write(_ marker: Marker, in catalog: URL) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? encoder.encode(marker) {
+            try? data.write(to: catalog.appendingPathComponent("prepared.json"), options: .atomic)
             try? data.write(to: markerURL, options: .atomic)
         }
     }
@@ -133,40 +137,26 @@ enum ShaderStore {
 
         var isPrepared: Bool {
             switch self {
-            case .prepared, .partly: return true
-            case .notPrepared, .otherRuntime: return false
+            case .prepared: return true
+            case .partly, .notPrepared, .otherRuntime: return false
             }
         }
     }
 
-    static func state(binaryPath: String?) -> State {
-        guard let marker = marker() else { return .notPrepared }
+    static func state(binaryPath: String?, catalog: URL?) -> State {
+        guard let catalog, let marker = marker(in: catalog) else { return .notPrepared }
         if let binaryPath, marker.runtime != runtimeIdentity(binaryPath: binaryPath) { return .otherRuntime }
-        return marker.finished && marker.fullWarmup == true ? .prepared(marker.preparedAt) : .partly(marker.preparedAt)
+        let size = try? catalog.appendingPathComponent("recipes-v1.bin").resourceValues(forKeys: [.fileSizeKey]).fileSize
+        return marker.catalogBytes != nil && marker.catalogBytes == size && marker.finished && marker.fullWarmup == true ? .prepared(marker.preparedAt) : .partly(marker.preparedAt)
     }
 }
 
-/// The warm-up pass: before the first play, the game's opening is run once where nobody
-/// sees or hears it, so that the shaders it needs are translated and compiled ahead of
-/// time instead of during play.
-///
-/// The game's shaders exist only inside the game's own files and reach the runtime while
-/// the game runs, so the pass is a real run of the game: no window, no sound, no
-/// controller, a new game started by scripted key presses from a throwaway copy of the
-/// starting save, with the settings the user plays with. Everything it compiles lands in
-/// Capri's `ShaderCache`; its save is thrown away. It covers what the pass reaches (the
-/// start-up, the menus, the opening scenes); places first seen later still compile their
-/// shaders at first sight.
-///
-/// On a Mac that has compiled nothing yet, the frame in which the game enters its world can
-/// take longer than the game's own watchdog allows (30 seconds), and the game then ends
-/// itself. What it compiled until then is kept (shaders are saved as they are made, the
-/// list of drawn materials every two seconds), so the pass starts the game again and the
-/// next start gets further. It goes on until a start runs its whole time, or two starts in
-/// a row add nothing, or `maxPasses` starts were made.
+/// Discover the first batch in an isolated guest run, then replay all saved
+/// descriptions in a Metal process before gameplay. Normal play records additional descriptions.
 enum ShaderWarmupService {
     enum Stage: Equatable {
         case checking
+        case discovering
         case warming
         case finishing
     }
@@ -177,7 +167,7 @@ enum ShaderWarmupService {
         var fraction: Double
         var detail: String
         var elapsed: Int = 0
-        var cap: Int = 0
+        var remainingSeconds: Int?
         var pipelines: Int = 0
         /// Which start of the game this is (from 1), and why the one before ended.
         var pass: Int = 1
@@ -187,7 +177,7 @@ enum ShaderWarmupService {
     }
 
     enum Outcome {
-        case finished(seconds: Int, pipelines: Int, failures: Int, passes: Int)
+        case finished(seconds: Int, pipelines: Int, failures: Int, runtime: String)
         case stopped(seconds: Int, pipelines: Int)
         /// The game ended by itself before the time was up, in every start made.
         case endedEarly(seconds: Int, pipelines: Int, passes: Int, lastLine: String)
@@ -198,8 +188,8 @@ enum ShaderWarmupService {
     /// scenes of a new game.
     static let defaultSeconds = 420
 
-    /// At most so many starts of the game in one warm-up.
-    static let maxPasses = 6
+    /// Retry an empty discovery once. Any saved records go straight to offline replay.
+    static let maxPasses = 2
 
     /// Enter every five seconds through the start-up screens and the menu into a new game;
     /// after that the opening plays by itself (as the test runs' own script does).
@@ -217,16 +207,36 @@ enum ShaderWarmupService {
         return process.terminationStatus == 0
     }
 
-    /// Runs the whole task on the calling thread (not the main one).
-    /// Older runtimes accept the environment flag silently and never publish
-    /// warm-up counters. Check for the protocol in the executable before launch.
-    static func reportingRuntime(selected: String, bundled: String?) -> String? {
-        let record = Data("capri_warm_processed=".utf8)
+    /// An empty catalog exits with 3 before xhost initializes Metal or loads a game.
+    static func reportingRuntime(selected: String, bundled: String?) throws -> String? {
+        let fm = FileManager.default
+        var visited = Set<URL>()
         for path in [selected, bundled].compactMap({ $0 }) {
-            guard FileManager.default.isExecutableFile(atPath: path),
-                  let binary = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
-                  binary.range(of: record) != nil else { continue }
-            return path
+            let binary = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
+            guard visited.insert(binary).inserted, fm.isExecutableFile(atPath: binary.path) else { continue }
+            let scratch = fm.temporaryDirectory.appendingPathComponent("capri-runtime-probe-" + UUID().uuidString, isDirectory: true)
+            try fm.createDirectory(at: scratch, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: scratch) }
+
+            let probe = Process()
+            probe.executableURL = binary
+            probe.arguments = ["--prepare-incremental"]
+            probe.currentDirectoryURL = scratch
+            probe.environment = ProcessInfo.processInfo.environment.merging([
+                "XH_GPU_CATALOG": scratch.path, "XH_STATE_DIR": scratch.path, "XH_SHADER_METAL_CACHE": scratch.path
+            ]) { _, temporary in temporary }
+            probe.standardInput = FileHandle.nullDevice
+            probe.standardOutput = FileHandle.nullDevice
+            probe.standardError = FileHandle.nullDevice
+            let exited = DispatchSemaphore(value: 0)
+            probe.terminationHandler = { _ in exited.signal() }
+            do { try probe.run() } catch { continue }
+            if exited.wait(timeout: .now() + 5) == .timedOut {
+                if probe.isRunning { end(probe) }
+                continue
+            }
+            if probe.terminationReason == .exit && probe.terminationStatus == 3 &&
+                fm.fileExists(atPath: scratch.appendingPathComponent("recipes-v1.bin").path) { return path }
         }
         return nil
     }
@@ -234,28 +244,34 @@ enum ShaderWarmupService {
     static func run(
         config: LauncherConfig,
         report: RomValidationReport?,
+        fullReplay: Bool = false,
         seconds cap: Int = defaultSeconds,
         isCancelled: @escaping () -> Bool,
         progress: @escaping (Progress) -> Void
     ) -> Outcome {
-        let fm = FileManager.default
         progress(Progress(stage: .checking, fraction: 0, detail: "Checking the game and the runtime…"))
         guard let dump = config.dumpFolderPath, !dump.isEmpty else {
             return .failed(LaunchError.invalidDumpFolder.localizedDescription)
+        }
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            return .failed("macOS did not provide a Metal device. Pipeline preparation requires a Metal GPU.")
         }
         if gameIsRunning() {
             return .failed("The game is running. Close it first: two at once do not fit in memory.")
         }
 
-        let own = CapriData.shaderCacheURL
-        let base = 0.0
-
-        // The pass itself.
         var quiet = config
         quiet.recordNextRun = false
+        quiet.renderMode = .lit
         let selected = GameLauncherService.runtimePath(config: quiet, report: report, rootURL: URL(fileURLWithPath: dump))
-        guard let runtime = reportingRuntime(selected: selected, bundled: BundledRuntime.inspect().xhostPath) else {
-            return .failed("The selected runtime cannot report shader warm-up progress. Open the updated Capri.app or select its xhost in Settings.")
+        let runtime: String
+        do {
+            guard let supported = try reportingRuntime(selected: selected, bundled: BundledRuntime.inspect().xhostPath) else {
+                return .failed("Neither the selected xhost nor the bundled xhost completed the empty pipeline catalog check.")
+            }
+            runtime = supported
+        } catch {
+            return .failed("Capri could not create its temporary runtime check. " + error.localizedDescription)
         }
         quiet.xhostBinaryPath = runtime
         let plan: LaunchPlan
@@ -264,212 +280,198 @@ enum ShaderWarmupService {
         } catch {
             return .failed(error.localizedDescription)
         }
-        let work = CapriData.warmupURL
-        let state = work.appendingPathComponent("state", isDirectory: true)
-        try? fm.removeItem(at: state)
-        let bundledSeed = BundledRuntime.inspect().seedStateDir
-        let workspaceSeed = URL(fileURLWithPath: dump).appendingPathComponent("analysis/host/draw_run/state_backup/state_after_y2").path
-        if let seed = [bundledSeed, workspaceSeed].compactMap({ $0 }).first(where: { fm.fileExists(atPath: $0) }) {
-            try? fm.copyItem(atPath: seed, toPath: state.path)
-        }
-        if !fm.fileExists(atPath: state.path) {
-            try? fm.createDirectory(at: state, withIntermediateDirectories: true)
-        }
-        defer { try? fm.removeItem(at: state) }
+        return prepare(plan: plan, dump: dump, work: CapriData.warmupURL, seconds: cap, fullReplay: fullReplay,
+                       isCancelled: isCancelled, progress: progress)
+    }
 
-        var env = ProcessInfo.processInfo.environment
-        for (k, v) in plan.environment { env[k] = v }
-        env["XH_SHADER_METAL_CACHE"] = own.path
-        env["XH_STATE_DIR"] = state.path
-        env["XH_WINDOW"] = "0"
-        env["XH_AUDIO"] = "0"
-        env["XH_CONTROLLER"] = "0"
-        env["XH_KEYS"] = keys
-        env["XH_STATS"] = "5"
-        env["XH_GPU_FULL_WARMUP"] = "1"
-        env["XH_GPU_DRAWN_PREBUILD_MAX"] = String(UInt64.max)
+    static func prepare(plan: LaunchPlan, dump: String, work: URL, seconds cap: Int, fullReplay: Bool = false,
+                        isCancelled: () -> Bool, progress: (Progress) -> Void) -> Outcome {
+        let fm = FileManager.default
+        let lockFD = open(work.appendingPathComponent("prepare.lock").path, O_CREAT | O_RDWR, 0o600)
+        guard lockFD >= 0 else { return .failed("Could not open the shader preparation lock.") }
+        defer { close(lockFD) }
+        guard flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { return .failed("Another shader preparation is running.") }
+        guard let folder = plan.environment["XH_GPU_CATALOG"] else { return .failed("Missing title pipeline catalog.") }
+        let catalog = URL(fileURLWithPath: folder)
+        let recipes = catalog.appendingPathComponent("recipes-v1.bin")
+        let began = Date()
+        let state = work.appendingPathComponent("state", isDirectory: true)
+        var env = ProcessInfo.processInfo.environment.merging(plan.environment) { _, planned in planned }
+        env["XH_SHADER_METAL_CACHE"] = CapriData.shaderCacheURL.path
+        env["XH_GPU_DISCOVERY"] = "0"
+        env["XH_GPU_FULL_WARMUP"] = "0"
         env["XH_GPU_WIREFRAME"] = "0"
         env["XH_GPU_FRAMEGEN"] = "off"
-        // Use most CPU cores + P-core prewarm boost during headless shader warmup so
-        // compilation finishes ~2x faster without affecting in-game thermal defaults.
-        let warmupWorkers = max(6, min(12, ProcessInfo.processInfo.activeProcessorCount - 2))
-        env["XH_GPU_WORKERS"] = String(warmupWorkers)
-        env["XH_GPU_PREWARM_BOOST"] = "1"
+        env["XH_GPU_DRAWN_LIST"] = ShaderStore.drawnListURL.path
+        env["XH_GPU_DRAWN_PREBUILD_MAX"] = String(UInt64.max)
+        env["XH_WINDOW"] = "0"
+        env["XH_AUDIO"] = "0"
         for key in ["XH_GPU_SCREENSHOT", "XH_GPU_SCREENSHOT_PAIR", "XH_DUMP_THREADS", "XH_GPU_TIMES"] {
             env.removeValue(forKey: key)
         }
+        var starts = 0
+        var succeeded = 0
+        func elapsed() -> Int { Int(Date().timeIntervalSince(began)) }
+        func stopped() -> Outcome { .stopped(seconds: elapsed(), pipelines: succeeded) }
 
-        // The materials drawn with are remembered whatever the play settings say: the next
-        // start makes them while loading instead of in the frame that first draws them.
-        env["XH_GPU_DRAWN_LIST"] = ShaderStore.drawnListURL.path
-
-        let logURL = work.appendingPathComponent("warmup.log")
-        let began = Date()
-        var pipelines = 0
-        var pass = 0
-        var restarts = 0
-        var stalls = 0
-        var note = runtime == selected ? "" : "Using the bundled xhost for shader preparation because the selected runtime lacks progress reporting."
-        var ending = ""
-        var stoppedByUser = false
-        var ranItsTime = false
-        var finalFailures = 0
-        var passPrepared = 0
-
-        while pass < maxPasses {
-            pass += 1
-            // Each start's log is kept beside the latest one (warmup-1.log, …).
-            if pass > 1 {
-                let kept = work.appendingPathComponent("warmup-\(pass - 1).log")
-                try? fm.removeItem(at: kept)
-                try? fm.moveItem(at: logURL, to: kept)
-            }
-            fm.createFile(atPath: logURL.path, contents: nil)
-            guard let log = try? FileHandle(forWritingTo: logURL) else {
-                return .failed("Capri cannot write the warm-up log in \(CapriData.display(work)).")
-            }
-            defer { try? log.close() }
-
-            guard let telemetry = try? FileHandle(forReadingFrom: logURL) else {
-                return .failed("Could not open the warm-up progress log.")
-            }
-            defer { try? telemetry.close() }
-            var remainder = Data()
-            let drawnBefore = ShaderStore.drawnListEntries()
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: plan.binaryPath)
-            process.arguments = [plan.exePath]
-            process.currentDirectoryURL = URL(fileURLWithPath: plan.workingDirectory)
-            process.environment = env
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = log
-            process.standardError = log
-            do {
-                try process.run()
-            } catch {
-                return .failed(LaunchError.failedToSpawn(error.localizedDescription).localizedDescription)
-            }
-
-            setRunning(process.processIdentifier)
-            let started = Date()
-            var passPipelines = 0
-            var processed = 0
-            var failures = 0
-            var submitted = 0
-            var lastGrowthAt = started
-            var convergedEarly = false
-            var endedByLauncher = false
-            while process.isRunning {
-                Thread.sleep(forTimeInterval: 1.0)
-                let now = Date()
-                let elapsed = Int(now.timeIntervalSince(started))
-                let text = cleaned(tail(logURL: logURL))
-                let counts = readCounts(from: telemetry, remainder: &remainder)
-                if let counts, counts.processed > processed || counts.started > submitted {
-                    submitted = counts.started
-                    processed = counts.processed
-                    failures = counts.failed
-                    passPipelines = processed - failures
-                    lastGrowthAt = now
+        func replayCatalog() throws -> Outcome? {
+            if isCancelled() { return stopped() }
+            progress(Progress(stage: .checking, fraction: 0, detail: "Reading discovered pipelines…"))
+            let log = work.appendingPathComponent("warmup.log")
+            var final: (processed: Int, failed: Int, started: Int)?
+            var baseline: (time: TimeInterval, processed: Int)?
+            var lastGrowth = ProcessInfo.processInfo.systemUptime
+            var reused = 0
+            let command = fullReplay ? "--prepare-discovered" : "--prepare-incremental"
+            let status = try runChild(plan, args: [command], env: env, logURL: log) { lines, tail in
+                let now = ProcessInfo.processInfo.systemUptime
+                for line in lines where line.hasPrefix("capri_catalog_error=") {
+                    throw WarmError(String(line.dropFirst("capri_catalog_error=".count)))
                 }
-                let drained = processed > 0 && processed == submitted
-                // Leave time for the scripted menu inputs (through 75 s) to
-                // reveal another batch, even if the first batch finishes early.
-                let wait = max(120 - elapsed, 45 - Int(now.timeIntervalSince(lastGrowthAt)), 0)
-                let detail = submitted == 0 ? "Waiting for the first pipeline…" :
-                    (drained ? "\(processed) processed · \(failures) failed · waiting up to \(wait)s for more" :
-                        "\(processed) processed · \(submitted - processed) in progress · \(failures) failed")
-                progress(Progress(
-                    stage: .warming,
-                    fraction: base + (0.98 - base) * min(1.0, Double(processed) / Double(max(1, submitted))),
-                    detail: detail,
-                    elapsed: elapsed,
-                    cap: 0,
-                    pipelines: max(pipelines, passPipelines),
-                    pass: pass,
-                    note: note,
-                    logLines: terminalLines(text)
-                ))
-                if isCancelled() { stoppedByUser = true }
-                if drained && wait == 0 && !stoppedByUser {
-                    endedByLauncher = true
-                    convergedEarly = true
-                    finalFailures = failures
-                    ending = "\(processed) processed, \(failures) unsupported or failed."
-                    end(process)
-                    break
+                if let row = lines.last(where: { $0.hasPrefix("capri_warm_reused=") }),
+                   let value = Int(row.dropFirst("capri_warm_reused=".count)), value >= 0 { reused = value }
+                if let count = warmCounts(in: lines.joined(separator: "\n")) {
+                    if baseline == nil { baseline = (now, count.processed) }
+                    if final?.processed != count.processed { lastGrowth = now }
+                    final = count
                 }
-                if stoppedByUser || now.timeIntervalSince(lastGrowthAt) >= Double(cap) {
-                    endedByLauncher = true
-                    ending = "No compilation progress for \(cap) seconds."
-                    end(process)
-                    break
+                if let count = final {
+                    succeeded = count.processed - count.failed
+                    var remaining: Int?
+                    if let baseline, now - lastGrowth < 10, now - baseline.time >= 5,
+                       count.processed - baseline.processed >= 2, count.started > count.processed {
+                        let estimate = Double(count.started - count.processed) * (now - baseline.time)
+                            / Double(count.processed - baseline.processed)
+                        remaining = Int(exactly: estimate.rounded(.up))
+                    }
+                    let queued = count.started - min(reused, count.started)
+                    let processed = max(0, count.processed - reused)
+                    progress(Progress(stage: queued == 0 ? .finishing : .warming, fraction: queued == 0 ? 1 : Double(processed) / Double(queued),
+                        detail: queued == 0 ? "All \(reused) pipelines are already prepared." :
+                            "\(reused) already prepared · \(processed) of \(queued) checked this run · \(count.failed) failed",
+                        elapsed: elapsed(), remainingSeconds: remaining, pipelines: succeeded, pass: 1, logLines: terminalLines(tail)))
                 }
+                if isCancelled() { return true }
+                if now - lastGrowth >= Double(cap) { throw WarmError("Preparation stopped reporting progress. See warmup.log.") }
+                return false
             }
-            process.waitUntilExit()
-            setRunning(0)
-            let passSeconds = Int(Date().timeIntervalSince(started))
-            let text = cleaned(tail(logURL: logURL))
-            if let counts = readCounts(from: telemetry, remainder: &remainder) { passPipelines = max(passPipelines, counts.processed - counts.failed) }
-            let gained = passPipelines > pipelines || ShaderStore.drawnListEntries() > drawnBefore
-            pipelines = max(pipelines, passPipelines)
-
-            if stoppedByUser { break }
-            if convergedEarly { passPrepared = passPipelines; ranItsTime = true; break }
-            if endedByLauncher { break }
-
-            // The game ended by itself. Start it again while that still adds something.
-            restarts += 1
-            ending = endingReason(text, after: passSeconds)
-            stalls = gained ? 0 : stalls + 1
-            if stalls >= 2 || pass >= maxPasses { break }
-            note = "Start \(pass) ended after \(passSeconds) s (\(ending)). What it compiled is kept; starting again."
-            progress(Progress(
-                stage: .warming, fraction: base, detail: "Starting the game again…",
-                elapsed: 0, cap: cap, pipelines: pipelines, pass: pass + 1, note: note, logLines: terminalLines(text)
-            ))
-            // (The memory of the game that ended is given back before the next one asks.)
-            Thread.sleep(forTimeInterval: 3.0)
-            if isCancelled() { stoppedByUser = true; break }
+            if isCancelled() { return stopped() }
+            // xhost checks the records under its catalog lock and returns 3 only when empty.
+            if status == 3 && final == nil { return nil }
+            guard status == 0, let count = final, count.started > 0, count.processed == count.started else {
+                return .failed("Preparation ended before the entire catalog was processed (exit \(status)). See warmup.log.")
+            }
+            // Earlier launchers left this marker after interrupted discovery.
+            try? fm.removeItem(at: catalog.appendingPathComponent("discovery-in-progress"))
+            ShaderStore.write(ShaderStore.Marker(preparedAt: Date(), seconds: elapsed(), pipelines: succeeded,
+                runtime: ShaderStore.runtimeIdentity(binaryPath: plan.binaryPath), finished: count.failed == 0, fullWarmup: true,
+                catalogBytes: try? recipes.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                passes: starts, restarts: max(0, starts - 1), lastEnding: "\(count.started) discovered, \(count.failed) failed"), in: catalog)
+            return .finished(seconds: elapsed(), pipelines: succeeded, failures: count.failed, runtime: plan.binaryPath)
         }
 
-        let seconds = Int(Date().timeIntervalSince(began))
-        progress(Progress(stage: .finishing, fraction: 0.99, detail: "Finishing…", elapsed: seconds, cap: cap, pipelines: pipelines, pass: pass, note: note))
-
-        // A pass counts once the game got far enough to have drawn with its shaders.
-        if pipelines > 0 {
-            ShaderStore.write(ShaderStore.Marker(
-                preparedAt: Date(),
-                seconds: seconds,
-                pipelines: pipelines,
-                runtime: ShaderStore.runtimeIdentity(binaryPath: plan.binaryPath),
-                finished: ranItsTime && finalFailures == 0,
-                fullWarmup: true,
-                passes: pass,
-                restarts: restarts,
-                lastEnding: ending.isEmpty ? nil : ending
-            ))
+        do {
+            try fm.createDirectory(at: catalog, withIntermediateDirectories: true)
+            if let result = try replayCatalog() { return result }
+            try? fm.removeItem(at: state)
+            let localSeed = URL(fileURLWithPath: dump).appendingPathComponent("analysis/host/draw_run/state_backup/state_after_y2").path
+            if let seed = [BundledRuntime.inspect().seedStateDir, localSeed].compactMap({ $0 }).first(where: { fm.fileExists(atPath: $0) }) {
+                try fm.copyItem(atPath: seed, toPath: state.path)
+            } else {
+                try fm.createDirectory(at: state, withIntermediateDirectories: true)
+            }
+            defer { try? fm.removeItem(at: state) }
+            var discoveryEnv = env
+            // The shipping FSR tables used during the opening require a 1080p Quality context.
+            // Offline replay and normal gameplay retain their own settings.
+            discoveryEnv["XH_TITLE_OUTPUT"] = "1920x1080"
+            discoveryEnv["XH_TITLE_RENDER_SCALE"] = String(2.0 / 3.0)
+            discoveryEnv["XH_GPU_UPSCALER"] = "metalfx"
+            discoveryEnv["XH_GPU_DISCOVERY"] = "1"
+            discoveryEnv["XH_STATE_DIR"] = state.path
+            discoveryEnv["XH_KEYS"] = keys
+            discoveryEnv["XH_CONTROLLER"] = "0"
+            var lastEnding = ""
+            while starts < maxPasses {
+                if isCancelled() { return stopped() }
+                starts += 1
+                let start = Date()
+                var lastGrowth = start
+                var count = 0
+                var timedOut = false
+                let log = work.appendingPathComponent("discovery-\(starts).log")
+                let status = try runChild(plan, args: [plan.exePath], env: discoveryEnv, logURL: log) { lines, tail in
+                    for line in lines {
+                        if line.hasPrefix("capri_catalog_error=") { throw WarmError(String(line.dropFirst("capri_catalog_error=".count))) }
+                        if line.hasPrefix("capri_discovered="), let value = Int(line.dropFirst("capri_discovered=".count)) {
+                            if value > count { lastGrowth = Date(); count = value }
+                        }
+                    }
+                    progress(Progress(stage: .discovering, fraction: 0, detail: "\(count) distinct pipelines discovered", elapsed: elapsed(), pass: starts, logLines: terminalLines(tail)))
+                    if isCancelled() { return true }
+                    let idle = Date().timeIntervalSince(lastGrowth)
+                    timedOut = idle >= Double(cap)
+                    return timedOut || (count > 0 && Date().timeIntervalSince(start) >= 120 && idle >= 45)
+                }
+                if isCancelled() { return stopped() }
+                lastEnding = "Discovery process exited (\(status)). See \(log.lastPathComponent)."
+                if let result = try replayCatalog() { return result }
+                if timedOut { throw WarmError("Discovery saved no pipelines for \(cap) seconds. See \(log.lastPathComponent).") }
+            }
+            return .endedEarly(seconds: elapsed(), pipelines: 0, passes: starts, lastLine: "No replayable descriptions were saved. \(lastEnding)")
+        } catch {
+            return .failed(error.localizedDescription)
         }
-        if stoppedByUser { return .stopped(seconds: seconds, pipelines: pipelines) }
-        if !ranItsTime {
-            return .endedEarly(seconds: seconds, pipelines: pipelines, passes: pass, lastLine: ending.isEmpty ? lastLine(logURL: logURL) : ending)
-        }
-        return .finished(seconds: seconds, pipelines: passPrepared, failures: finalFailures, passes: pass)
     }
 
-    /// Why the game ended by itself, from its log.
-    static func endingReason(_ text: String, after seconds: Int) -> String {
-        if text.contains("UNHANDLED guest exception") {
-            // The game's own watchdog writes to address 0 from this function when a frame
-            // took longer than 30 seconds: on a first run, the frame that enters the world.
-            if text.contains("fn 0x23cf620") {
-                return "the game's own watchdog: a frame took over 30 s while shaders were compiled"
-            }
-            let line = text.split(separator: "\n").last { $0.contains("raised at") }
-            return "the game faulted" + (line.map { ": " + shortened(String($0)) } ?? "")
+    private struct WarmError: LocalizedError {
+        var errorDescription: String?
+        init(_ text: String) { errorDescription = text }
+    }
+
+    /// Consume complete records, including the final bytes from a short-lived child.
+    private static func runChild(_ plan: LaunchPlan, args: [String], env: [String: String], logURL: URL,
+                                 update: ([Substring], String) throws -> Bool) throws -> Int32 {
+        try Data().write(to: logURL)
+        let writer = try FileHandle(forWritingTo: logURL)
+        defer { try? writer.close() }
+        let reader = try FileHandle(forReadingFrom: logURL)
+        defer { try? reader.close() }
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: plan.binaryPath)
+        child.arguments = args
+        child.currentDirectoryURL = URL(fileURLWithPath: plan.workingDirectory)
+        child.environment = env
+        child.standardInput = FileHandle.nullDevice
+        child.standardOutput = writer
+        child.standardError = writer
+        try child.run()
+        setRunning(child.processIdentifier)
+        defer {
+            if child.isRunning { end(child) }
+            child.waitUntilExit()
+            setRunning(0)
         }
-        let last = text.split(separator: "\n").last.map { shortened(String($0)) } ?? ""
-        return last.isEmpty ? "no last line" : "last line: \(last)"
+        var remainder = Data()
+        while true {
+            let active = child.isRunning
+            var records = [Substring]()
+            while let chunk = try reader.read(upToCount: 128 * 1024), !chunk.isEmpty {
+                remainder.append(chunk)
+                guard let newline = remainder.lastIndex(of: 10) else { continue }
+                let lines = String(decoding: remainder[...newline], as: UTF8.self).split(separator: "\n")
+                records.append(contentsOf: lines.filter { $0.hasPrefix("capri_") })
+                remainder.removeSubrange(...newline)
+            }
+            if try update(records, cleaned(tail(logURL: logURL))) {
+                if child.isRunning { end(child) }
+                break
+            }
+            if !active { break }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        child.waitUntilExit()
+        return child.terminationStatus
     }
 
     /// A log line as the card shows it: no date, no home folder, not longer than the card.
@@ -526,20 +528,6 @@ enum ShaderWarmupService {
         return String(decoding: data, as: UTF8.self)
     }
 
-    /// Consume complete records even when unrelated runtime output fills the UI log tail.
-    static func readCounts(from file: FileHandle, remainder: inout Data) -> (processed: Int, failed: Int, started: Int)? {
-        var latest: (processed: Int, failed: Int, started: Int)?
-        while let chunk = try? file.read(upToCount: 128 * 1024), !chunk.isEmpty {
-            remainder.append(chunk)
-            guard let newline = remainder.lastIndex(of: 10) else { continue }
-            if let counts = warmCounts(in: String(decoding: remainder[...newline], as: UTF8.self)) {
-                latest = counts
-            }
-            remainder.removeSubrange(...newline)
-        }
-        return latest
-    }
-
     static func warmCounts(in text: String) -> (processed: Int, failed: Int, started: Int)? {
         for line in text.split(separator: "\n").reversed() where line.hasPrefix("capri_warm_processed=") {
             let fields = line.split(separator: " ")
@@ -553,7 +541,4 @@ enum ShaderWarmupService {
         return nil
     }
 
-    private static func lastLine(logURL: URL) -> String {
-        cleaned(tail(logURL: logURL, bytes: 8 * 1024)).split(separator: "\n").last.map { shortened(String($0)) } ?? ""
-    }
 }

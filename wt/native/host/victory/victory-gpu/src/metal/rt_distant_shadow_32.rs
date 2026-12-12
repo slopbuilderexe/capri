@@ -29,7 +29,7 @@ use super::exec::Run;
 use super::heaps;
 use super::record::DrawCall;
 use super::rt_accel;
-use super::rt_common::{buffer, is_depth, is_sint, is_stencil, is_uint, texture};
+use super::rt_common::{buffer, is_depth, is_sint, is_uint, stencil_in_x, texture};
 use super::{Buffer, Host, Texture};
 
 pub(super) const HASH: &str = "a1b20bc47e3c9597";
@@ -124,7 +124,8 @@ pub(super) struct Args {
     /// The flags view t209 gives its value in x (a stencil view on Metal), not in y.
     pub(super) stencil_in_x: u32,
     pub(super) b18: u32,
-    pub(super) pad: [u32; 3],
+    pub(super) has_leak_scene: u32,
+    pub(super) pad: [u32; 2],
 }
 
 pub(crate) static DISPATCHES: AtomicU64 = AtomicU64::new(0);
@@ -194,7 +195,8 @@ pub(super) fn dispatch_variant(run: &mut Run<'_>, record: &DrawCall<'_>, variant
     let meta356 = t356.instance_meta.clone().ok_or("distant shadows: t356 has no instance records")?;
     // The leak plug's top level (e8c96235 LP.1: T1 dword 40). Nothing is read from it after a hit.
     let t357 = if variant.leak_plug {
-        Some(tlas(h1(40), "distant shadows (leak plug): no address of t357 (leak-plug TLAS)", "distant shadows (leak plug): t357 (leak-plug TLAS) is not built yet")?)
+        let va = rt_accel::tlas_va_from_handle(h1(40)).ok_or("distant shadows: missing leak-plug scene descriptor")?;
+        rt_accel::get_tlas(va)
     } else {
         None
     };
@@ -268,9 +270,10 @@ pub(super) fn dispatch_variant(run: &mut Run<'_>, record: &DrawCall<'_>, variant
         n355: t355.instance_count,
         n356: t356.instance_count,
         nheap,
-        stencil_in_x: u32::from(is_stencil(t209.pixelFormat())),
+        stencil_in_x: u32::from(stencil_in_x(t209.pixelFormat(), t209.swizzle())),
         b18: count(h1(96), 1),
-        pad: [0; 3],
+        has_leak_scene: u32::from(t357.is_some()),
+        pad: [0; 2],
     };
 
     let (encoder, call) = run.native_pass_shared(record)?;
@@ -292,8 +295,17 @@ pub(super) fn dispatch_variant(run: &mut Run<'_>, record: &DrawCall<'_>, variant
         args,
     };
     encode(&encoder, kernels, &bound);
-    if let Some(t357) = &t357 {
-        encode_leak_plug(&encoder, t357);
+    if variant.leak_plug {
+        // Keep the Metal argument valid even while the optional scene is
+        // unavailable. The kernel gates that ray on has_leak_scene.
+        encode_leak_plug(&encoder, t357.as_deref().unwrap_or(&t355));
+        if t357.is_none() {
+            static MISSING: AtomicU64 = AtomicU64::new(0);
+            let n = MISSING.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(n, frame = run.frame, "distant shadow trace used the near and far scenes while the leak-plug scene was unavailable");
+            }
+        }
     }
     call.dispatch(&encoder, GROUP);
     run.end_native_pass(super::exec::SCOPE_TEXTURES);
@@ -638,7 +650,7 @@ pub(super) mod tests {
 
         let args = Args {
             b16: 288, b32: 16, b362: 16, b31: 16, f31: 0, b33: 256, b13: 2048, b347: 68, n340: 16, b351: 128, b17: 512,
-            b10: 340, n355: 3, n356: 1, nheap: 2, stencil_in_x: 0, b18: 48, pad: [0; 3],
+            b10: 340, n355: 3, n356: 1, nheap: 2, stencil_in_x: 0, b18: 48, has_leak_scene: 0, pad: [0; 2],
         };
         let bound = Bound {
             tlases: [&t355, &t356],

@@ -129,12 +129,13 @@ fn pack_stage_slots(elements: &[SigElement], filter_used: bool) -> (Vec<StageSlo
     let mut by_row: BTreeMap<u32, Vec<(usize, &SigElement)>> = BTreeMap::new();
     let mut ungrouped: Vec<(usize, &SigElement)> = Vec::new();
     for (id, e) in elements.iter().enumerate() {
-        if e.kind != 0 || (filter_used && e.usage == 0) {
+        if e.kind != 0 {
             continue;
         }
         match e.row {
             Some(r) => by_row.entry(r).or_default().push((id, e)),
-            None => ungrouped.push((id, e)),
+            None if !filter_used || e.usage != 0 => ungrouped.push((id, e)),
+            None => {}
         }
     }
     let push_single = |slots: &mut Vec<StageSlot>, map: &mut HashMap<usize, (usize, usize)>, id: usize, e: &SigElement| {
@@ -157,10 +158,17 @@ fn pack_stage_slots(elements: &[SigElement], filter_used: bool) -> (Vec<StageSlo
         });
         map.insert(id, (slot_idx, 0));
     };
-    for (r, es) in by_row {
+    for (r, mut es) in by_row {
         let first_float = es[0].1.comp == 9;
         let first_half = es[0].1.half;
         let uniform = es.iter().all(|(_, e)| (e.comp == 9) == first_float && e.half == first_half);
+        // Classify the declared row before dropping unread fragment inputs. A
+        // float2/uint2 pair is exported as two named semantics by the vertex
+        // stage even when the fragment only reads the upper uint2.
+        if filter_used {
+            es.retain(|(_, e)| e.usage != 0);
+            if es.is_empty() { continue; }
+        }
         if uniform {
             let is_signed = !first_float && es.iter().any(|(_, e)| e.comp == 4);
             let cols = es
@@ -2752,6 +2760,25 @@ mod tests {
             off += 4 * clip_floats;
         }
         off
+    }
+
+    #[test]
+    fn unread_float_neighbour_preserves_the_integer_varying_name_and_width() {
+        let mut uv = mk_elem(7, 0, 2, 9, false);
+        uv.name = "TEXCOORD".into();
+        uv.index = 2;
+        uv.usage = 0;
+        let mut normal = mk_elem(7, 2, 2, 5, false);
+        normal.name = "NORMAL".into();
+        normal.index = 2;
+        let signature = [uv, normal];
+        let (vertex, _) = pack_stage_slots(&signature, false);
+        let (fragment, map) = pack_stage_slots(&signature, true);
+        assert_eq!(fragment.len(), 1);
+        assert_eq!((&*fragment[0].name, &*fragment[0].type_name), ("normal2", "uint2"));
+        assert_eq!(vertex[1].name, fragment[0].name);
+        assert_eq!(map.get(&1), Some(&(0, 0)));
+        assert!(!map.contains_key(&0));
     }
 
     #[test]

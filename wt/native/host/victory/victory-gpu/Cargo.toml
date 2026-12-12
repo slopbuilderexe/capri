@@ -47,6 +47,8 @@ windows = { workspace = true, features = [
 
 # xhost: the Metal host backend (src/metal/), macOS only.
 [target.'cfg(target_os = "macos")'.dependencies]
+serde.workspace = true
+serde_json = "1"
 objc2 = "0.6"
 objc2-foundation = "0.3"
 dispatch2 = "0.3"

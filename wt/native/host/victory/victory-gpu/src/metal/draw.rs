@@ -2192,7 +2192,7 @@ impl Run<'_> {
             a.setLoadAction(MTLLoadAction::Load);
             if let Some(c) = folded.iter().find(|p| p.depth.is_none() && p.key().1 == views[i]) {
                 a.setLoadAction(MTLLoadAction::Clear);
-                a.setClearColor(MTLClearColor { red: f64::from(c.color[0]), green: f64::from(c.color[1]), blue: f64::from(c.color[2]), alpha: f64::from(c.color[3]) });
+                a.setClearColor(super::clear::load_color(t.format, c.color));
             }
             a.setStoreAction(if self.store_action_dont_care(&key, targets, t, StoreAspect::Color) {
                 add(&C.dont_care_color, 1);

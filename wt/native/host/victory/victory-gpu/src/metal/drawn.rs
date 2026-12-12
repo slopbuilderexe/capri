@@ -221,6 +221,20 @@ pub(crate) fn note(key: u64, entry: Entry) {
     list.fresh.lock().unwrap_or_else(|e| e.into_inner()).push((key, entry));
 }
 
+/// Fingerprint the observed pass shapes without consuming the prebuild budget.
+pub(super) fn variant_stamp(key: u64) -> u64 {
+    use std::hash::Hash;
+    let Some(list) = list() else { return 0 };
+    let known = list.known.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = Fx::default();
+    if let Some(entries) = known.get(&key) {
+        for entry in entries {
+            if let Entry::Render(v) = entry { v.hash(&mut h); }
+        }
+    }
+    h.finish()
+}
+
 /// What the file of the earlier runs lists for the pipeline `key`, less the
 /// states past this run's cap.
 pub(crate) fn listed(key: u64) -> Vec<Entry> {

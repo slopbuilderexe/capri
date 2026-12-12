@@ -365,7 +365,9 @@ impl Converter {
                 });
             }
             let mut error = std::ptr::null_mut();
-            let output = (f.IRCompilerAllocCompileAndLink)(compiler.0, c"main".as_ptr(), input.0, &mut error);
+            // Capri supplies single-stage DXIL. Let the converter use the declared
+            // entry point. A name here selects an export from a multi-entry library.
+            let output = (f.IRCompilerAllocCompileAndLink)(compiler.0, std::ptr::null(), input.0, &mut error);
             let output = Guard(output, f.IRObjectDestroy);
             if !error.is_null() || output.0.is_null() {
                 return Err(self.error("compile", error));
@@ -408,6 +410,9 @@ impl Converter {
                 });
             }
             let entry_point = text((f.IRShaderReflectionGetEntryPointFunctionName)(reflection.0));
+            if entry_point.is_empty() {
+                return Err(ConvertError { step: "reflection", code: 0, payload: format!("no Metal entry point for stage {stage}") });
+            }
             let json = (f.IRShaderReflectionCopyJSONString)(reflection.0);
             let reflection_json = text(json);
             if !json.is_null() {

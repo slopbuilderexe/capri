@@ -169,10 +169,18 @@ private struct WarmupCard: View {
     @EnvironmentObject var appState: AppState
     let progress: ShaderWarmupService.Progress
 
+    private var heading: String {
+        switch progress.stage {
+        case .checking: return "Checking the pipeline catalog"
+        case .discovering: return "Discovering pipelines"
+        case .warming: return "Preparing pipelines"
+        case .finishing: return "Pipelines ready"
+        }
+    }
+
     private var timeText: String {
-        guard progress.cap > 0 else { return "" }
-        let left = max(0, progress.cap - progress.elapsed)
-        return left >= 60 ? "about \(Int((Double(left) / 60).rounded(.up))) min left" : "\(left) s left"
+        guard let left = progress.remainingSeconds else { return "" }
+        return left >= 60 ? "about \(Int((Double(left) / 60).rounded(.up))) min left" : "about \(left) s left"
     }
 
     var body: some View {
@@ -182,27 +190,33 @@ private struct WarmupCard: View {
                     .font(.system(size: 24, weight: .bold))
                     .foregroundStyle(CapriPalette.amber)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(progress.pass > 1 ? "Preparing the game's shaders (start \(progress.pass))" : "Preparing the game's shaders")
+                    Text(heading)
                         .font(.system(size: 18, weight: .heavy, design: .rounded))
                         .foregroundStyle(.white)
-                    Text("The opening of the game is running unseen and unheard, so that its shaders are compiled before you play.")
+                    if progress.stage == .discovering {
+                        Text("Collecting unique descriptions from the game’s opening.")
                         .font(.system(size: 12))
                         .foregroundStyle(.white.opacity(0.68))
                         .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
 
             VStack(alignment: .leading, spacing: 7) {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.white.opacity(0.10))
-                        Capsule()
-                            .fill(CapriPalette.playGradient)
-                            .frame(width: max(8, geo.size.width * progress.fraction))
-                            .animation(.linear(duration: 1.0), value: progress.fraction)
+                if progress.stage == .discovering || progress.stage == .checking {
+                    SweepBar(done: false)
+                } else {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.10))
+                            Capsule()
+                                .fill(CapriPalette.playGradient)
+                                .frame(width: max(8, geo.size.width * progress.fraction))
+                                .animation(.linear(duration: 1.0), value: progress.fraction)
+                        }
                     }
+                    .frame(height: 9)
                 }
-                .frame(height: 9)
 
                 HStack {
                     Text(progress.detail)
@@ -269,9 +283,7 @@ private struct WarmupPromptCard: View {
                     .foregroundStyle(.white)
             }
 
-            Text(again
-                 ? "This version of Capri may make the game's shaders anew. Capri can run the opening of the game unseen for about \(ShaderWarmupService.defaultSeconds / 60) minutes so they are compiled before you play; without it the game compiles them while you play and stutters until it has."
-                 : "The game's shaders have to be compiled for this Mac once. Capri can run the opening of the game unseen for about \(ShaderWarmupService.defaultSeconds / 60) minutes so that is done before you play; without it the game compiles them while you play and stutters until it has.")
+            Text("Play prepares new or changed pipelines and retries failures. Run a full pass to check every discovered description again.")
                 .font(.system(size: 12.5))
                 .foregroundStyle(.white.opacity(0.78))
                 .fixedSize(horizontal: false, vertical: true)
@@ -291,7 +303,7 @@ private struct WarmupPromptCard: View {
                 Button {
                     appState.startWarmup()
                 } label: {
-                    Label("Prepare Now", systemImage: "flame.fill")
+                    Label("Run Full Preparation", systemImage: "flame.fill")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.white)
                 }

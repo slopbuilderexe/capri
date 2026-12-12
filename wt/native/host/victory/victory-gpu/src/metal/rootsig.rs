@@ -9,7 +9,7 @@
 //! argument buffers its translated shaders read.
 
 /// `D3D12_ROOT_PARAMETER_TYPE`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Parameter {
     Table(Vec<Range>),
     Constants { register: u32, space: u32, count: u32 },
@@ -19,7 +19,7 @@ pub(crate) enum Parameter {
 }
 
 /// One range of a descriptor table (`D3D12_DESCRIPTOR_RANGE1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Range {
     /// 0 shader resources, 1 unordered access, 2 constant buffers, 3 samplers.
     pub(crate) kind: u32,
@@ -32,7 +32,7 @@ pub(crate) struct Range {
     pub(crate) offset: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Layout {
     /// The part's version word: 1 (1.0), 2 (1.1), 3 (1.2).
     pub(crate) version: u32,

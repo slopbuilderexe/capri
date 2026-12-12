@@ -110,6 +110,14 @@ fn main() {
         eprintln!("usage: xhost <path-to-game-exe>");
         std::process::exit(2);
     };
+    #[cfg(target_os = "macos")]
+    if matches!(exe.as_str(), "--prepare-discovered" | "--prepare-incremental") {
+        match victory_gpu::metal::prepare_discovered(exe == "--prepare-incremental") {
+            Ok(true) => return,
+            Ok(false) => std::process::exit(3), // No descriptions yet.
+            Err(err) => { eprintln!("capri_catalog_error={err}"); std::process::exit(1); }
+        }
+    }
     if exe == "--shader-fingerprint" {
         #[cfg(target_os = "macos")]
         println!("{}", victory_gpu::metal::shader_fingerprint());
@@ -128,6 +136,11 @@ fn main() {
             .exec();
         eprintln!("[xhost] re-exec failed: {err}");
         std::process::exit(1);
+    }
+    #[cfg(target_os = "macos")]
+    if victory_gpu::metal::frame_pacing_enabled() {
+        services::use_realtime_title_clock();
+        eprintln!("[xhost] frame generation display pacer enabled; game clock follows wall time");
     }
     let exe = PathBuf::from(exe);
     game_lock(&exe);

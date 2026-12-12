@@ -226,6 +226,25 @@ fn release_if_idle() -> bool {
     false
 }
 
+/// Both translated and native compute kernels use the same persistent archive.
+pub(super) fn compute_state(
+    device: &ProtocolObject<dyn MTLDevice>,
+    function: &ProtocolObject<dyn objc2_metal::MTLFunction>,
+) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLComputePipelineState>>, Retained<NSError>> {
+    let Some(archive) = get(device) else {
+        return device.newComputePipelineStateWithFunction_error(function);
+    };
+    let desc = objc2_metal::MTLComputePipelineDescriptor::new();
+    desc.setComputeFunction(Some(function));
+    archive.make_with(
+        |list, options| {
+            desc.setBinaryArchives(list);
+            device.newComputePipelineStateWithDescriptor_options_reflection_error(&desc, options, None)
+        },
+        |a| a.addComputePipelineFunctionsWithDescriptor_error(&desc),
+    )
+}
+
 impl Archive {
     /// The state from the archive (`make` with `FailOnBinaryArchiveMiss`),
     /// else made anew and its functions added (`add`).

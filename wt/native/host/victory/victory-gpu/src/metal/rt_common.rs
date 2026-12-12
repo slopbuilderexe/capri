@@ -2,7 +2,7 @@
 //! the title's resources by the table offsets its programs load them from, and the formats a
 //! kernel's texture arguments must have. The Metal side is `rt_common.metal`.
 
-use objc2_metal::{MTLMathMode, MTLPixelFormat, MTLTexture};
+use objc2_metal::{MTLMathMode, MTLPixelFormat, MTLTexture, MTLTextureSwizzle, MTLTextureSwizzleChannels};
 
 use super::exec::Run;
 use super::heaps::{self, Use};
@@ -14,6 +14,14 @@ pub(super) fn is_depth(f: MTLPixelFormat) -> bool {
 
 pub(super) fn is_stencil(f: MTLPixelFormat) -> bool {
     matches!(f, MTLPixelFormat::Stencil8 | MTLPixelFormat::X32_Stencil8 | MTLPixelFormat::X24_Stencil8)
+}
+
+/// Native shadow kernels read the descriptor's green component. Only a raw Metal
+/// stencil plane still needs its red component translated to guest green.
+pub(super) fn stencil_in_x(format: MTLPixelFormat, swizzle: MTLTextureSwizzleChannels) -> bool {
+    use MTLTextureSwizzle as S;
+    is_stencil(format)
+        && swizzle == (MTLTextureSwizzleChannels { red: S::Red, green: S::Green, blue: S::Blue, alpha: S::Alpha })
 }
 
 pub(super) fn is_uint(f: MTLPixelFormat) -> bool {
@@ -422,5 +430,24 @@ mod tests {
         assert_eq!(constant_value("-0.5f"), Some(-0.5));
         assert_eq!(constant_value("4"), None);
         assert_eq!(constant_value("1.0f / x"), None);
+    }
+}
+
+#[cfg(test)]
+mod stencil_channel_tests {
+    use super::*;
+    use MTLTextureSwizzle as S;
+
+    #[test]
+    fn shadow_flags_follow_the_bound_stencil_view() {
+        let raw = MTLTextureSwizzleChannels { red: S::Red, green: S::Green, blue: S::Blue, alpha: S::Alpha };
+        let mapped = MTLTextureSwizzleChannels { red: S::Zero, green: S::Red, blue: S::Zero, alpha: S::One };
+        for format in [MTLPixelFormat::X32_Stencil8, MTLPixelFormat::X24_Stencil8, MTLPixelFormat::Stencil8] {
+            assert!(stencil_in_x(format, raw));
+            assert!(!stencil_in_x(format, mapped));
+            assert!(!stencil_in_x(format, MTLTextureSwizzleChannels { green: S::Zero, ..raw }));
+        }
+        assert!(!stencil_in_x(MTLPixelFormat::RG8Uint, raw));
+        assert!(!stencil_in_x(MTLPixelFormat::R8Uint, mapped));
     }
 }

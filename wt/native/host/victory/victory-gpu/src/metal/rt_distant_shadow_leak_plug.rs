@@ -118,7 +118,7 @@ mod tests {
     /// the scenes keep each group's visibilities equal, so no group takes the second pass (F:
     /// with v13 = -1 the second pass is `any_diff`). Stored (O'): (0 << 8) | lpHit << 13 |
     /// trunc(255 sqrt(vis) + 0.5): vis 0, lpHit 1 -> 0x2000; vis 1, lpHit 0 -> 255 = 0xff.
-    fn run_leak(blockers: &[Blocker], bit29: bool) -> (Vec<u32>, Vec<u32>) {
+    fn run_leak(blockers: &[Blocker], bit29: bool, has_leak_scene: bool) -> (Vec<u32>, Vec<u32>) {
         let host = crate::metal::test_host().expect("a Metal device");
         let kernels = kernels(host).expect("the kernel");
 
@@ -181,7 +181,7 @@ mod tests {
 
         let args = Args {
             b16: 288, b32: 16, b362: 16, b31: 16, f31: 0, b33: 256, b13: 2048, b347: 68, n340: 1, b351: 32, b17: 512,
-            b10: 340, n355: 1, n356: 1, nheap: 0, stencil_in_x: 0, b18: 48, pad: [0; 3],
+            b10: 340, n355: 1, n356: 1, nheap: 0, stencil_in_x: 0, b18: 48, has_leak_scene: u32::from(has_leak_scene), pad: [0; 2],
         };
         let bound = Bound {
             tlases: [&t_main, &t_main],
@@ -191,10 +191,11 @@ mod tests {
             textures: [&t364, &t205, &t209, &t204, &t363, &t365, &t366, &u44],
             args,
         };
-        // SAFETY: the counters' buffer holds STATS words.
-        let before: [u32; STATS] = unsafe { kernels.stats.contents().as_ptr().cast::<[u32; STATS]>().read_volatile() };
+        // Every fixture has its own counters, including when Cargo runs them concurrently.
+        let (stats, _) = buf(host, STATS * 4, &[]);
         let encoder = cmd.computeCommandEncoder().unwrap();
         encode(&encoder, kernels, &bound);
+        unsafe { encoder.setBuffer_offset_atIndex(Some(&stats), 0, 18) };
         encode_leak_plug(&encoder, &t357);
         encoder.dispatchThreadgroups_threadsPerThreadgroup(
             MTLSize { width: 2, height: 1, depth: 1 },
@@ -204,14 +205,13 @@ mod tests {
         cmd.commit();
         cmd.waitUntilCompleted();
         assert_eq!(cmd.status(), objc2_metal::MTLCommandBufferStatus::Completed);
-        // SAFETY: as above.
-        let after: [u32; STATS] = unsafe { kernels.stats.contents().as_ptr().cast::<[u32; STATS]>().read_volatile() };
-        let counted: Vec<u32> = (0..STATS).map(|i| after[i] - before[i]).collect();
+        // SAFETY: the buffer holds STATS words and the command buffer completed.
+        let counted: [u32; STATS] = unsafe { stats.contents().as_ptr().cast::<[u32; STATS]>().read_volatile() };
         for &v in &va {
             rt_accel::mapping_replaced(v as usize, 64);
         }
         drop((blas_far, blas_lp, inst_main, inst_lp, mem));
-        (words(&u44, 8, 8), counted)
+        (words(&u44, 8, 8), counted.to_vec())
     }
 
     /// Every texel of group 0 (hy 0-3) must be `g0`, of group 1 (hy 4-7) `g1`.
@@ -236,6 +236,14 @@ mod tests {
         vec![64, 0, 64, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0, lp, hits, hits]
     }
 
+    #[test]
+    fn trace_writes_new_visibility_when_the_leak_scene_is_missing() {
+        if crate::metal::test_host().is_none() { return; }
+        let (texels, counted) = run_leak(&[blocker(GROUP0, 10.0, 0x10, true)], true, false);
+        assert!(check(&texels, 0xff, 0xff).is_empty());
+        assert_eq!(counted, counts(0, 0));
+    }
+
     /// An opaque blocker of mask 0x10 in t357 within 20 units toward the light shadows the pixel
     /// (vis 0, bit 13: 0x2000) although traversals 1 and 2 find nothing: group 0 at z 10 (t ~ 8);
     /// group 1's blocker at z 22.5 (t >= 20.4999) is beyond the leak plug's reach: 0xff.
@@ -244,7 +252,7 @@ mod tests {
         if crate::metal::test_host().is_none() {
             return;
         }
-        let (texels, counted) = run_leak(&[blocker(GROUP0, 10.0, 0x10, true), blocker(GROUP1, 22.5, 0x10, true)], true);
+        let (texels, counted) = run_leak(&[blocker(GROUP0, 10.0, 0x10, true), blocker(GROUP1, 22.5, 0x10, true)], true, true);
         let mut failures = check(&texels, 0x2000, 0xff);
         if counted != counts(64, 32) {
             failures.push(format!("counters {counted:?}, want {:?}", counts(64, 32)));
@@ -259,7 +267,7 @@ mod tests {
         if crate::metal::test_host().is_none() {
             return;
         }
-        let (texels, counted) = run_leak(&[blocker(GROUP0, 21.5, 0x10, true), blocker(GROUP1, 22.5, 0x10, true)], true);
+        let (texels, counted) = run_leak(&[blocker(GROUP0, 21.5, 0x10, true), blocker(GROUP1, 22.5, 0x10, true)], true, true);
         let mut failures = check(&texels, 0x2000, 0xff);
         if counted != counts(64, 32) {
             failures.push(format!("counters {counted:?}, want {:?}", counts(64, 32)));
@@ -275,7 +283,7 @@ mod tests {
         if crate::metal::test_host().is_none() {
             return;
         }
-        let (texels, counted) = run_leak(&[blocker(GROUP0, 10.0, 0xef, true), blocker(GROUP1, 10.0, 0x10, true)], true);
+        let (texels, counted) = run_leak(&[blocker(GROUP0, 10.0, 0xef, true), blocker(GROUP1, 10.0, 0x10, true)], true, true);
         let mut failures = check(&texels, 0xff, 0x2000);
         if counted != counts(64, 32) {
             failures.push(format!("counters {counted:?}, want {:?}", counts(64, 32)));
@@ -290,7 +298,7 @@ mod tests {
         if crate::metal::test_host().is_none() {
             return;
         }
-        let (texels, counted) = run_leak(&[blocker(GROUP0, 10.0, 0x10, true), blocker(GROUP1, 10.0, 0x10, true)], false);
+        let (texels, counted) = run_leak(&[blocker(GROUP0, 10.0, 0x10, true), blocker(GROUP1, 10.0, 0x10, true)], false, true);
         let mut failures = check(&texels, 0xff, 0xff);
         if counted != counts(0, 0) {
             failures.push(format!("counters {counted:?}, want {:?}", counts(0, 0)));
@@ -306,7 +314,7 @@ mod tests {
         if crate::metal::test_host().is_none() {
             return;
         }
-        let (texels, counted) = run_leak(&[blocker(GROUP0, 10.0, 0x10, false), blocker(GROUP1, 10.0, 0x10, true)], true);
+        let (texels, counted) = run_leak(&[blocker(GROUP0, 10.0, 0x10, false), blocker(GROUP1, 10.0, 0x10, true)], true, true);
         let mut failures = check(&texels, 0xff, 0x2000);
         if counted != counts(64, 32) {
             failures.push(format!("counters {counted:?}, want {:?}", counts(64, 32)));

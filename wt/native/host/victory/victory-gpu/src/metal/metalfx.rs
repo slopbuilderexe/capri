@@ -179,14 +179,51 @@ pub(crate) fn parameters(up: &Upscale) -> ([f32; 2], [f32; 2]) {
     ([up.jitter[0] * sign[0], up.jitter[1] * sign[1]], scale)
 }
 
+/// Only descriptor changes require a new scaler. The active dimensions within
+/// a dynamic range are supplied to MetalFX for each frame.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum InputRange {
+    Fixed,
+    Dynamic { min: f32, max: f32 },
+    SpatialOnly,
+}
+
+fn input_range(backing: (usize, usize), content: (usize, usize), output: (usize, usize), limits: Option<(f32, f32)>) -> InputRange {
+    if backing == content { return InputRange::Fixed; }
+    if let Some((min, max)) = limits {
+        let range = min..=max;
+        let x = output.0 as f32 / content.0 as f32;
+        let y = output.1 as f32 / content.1 as f32;
+        if range.contains(&x) && range.contains(&y) { return InputRange::Dynamic { min, max }; }
+    }
+    InputRange::SpatialOnly
+}
+
+fn device_scale_limits(host: &Host) -> Option<(f32, f32)> {
+    static LIMITS: OnceLock<Option<(f32, f32)>> = OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        if !objc2::available!(macos = 14.0) { return None; }
+        let device: &ProtocolObject<dyn MTLDevice> = &host.device;
+        // SAFETY: the single host device lives for the duration of the process.
+        unsafe {
+            let descriptor = class!(MTLFXTemporalScalerDescriptor);
+            let supported: bool = msg_send![descriptor, supportsDevice: device];
+            if !supported { return None; }
+            let min: f32 = msg_send![descriptor, supportedInputContentMinScaleForDevice: device];
+            let max: f32 = msg_send![descriptor, supportedInputContentMaxScaleForDevice: device];
+            (min.is_finite() && max.is_finite() && min > 0.0 && max >= min).then_some((min, max))
+        }
+    })
+}
+
 /// What a scaler is made for.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 struct Key {
     color: (MTLPixelFormat, usize, usize),
     depth: Option<MTLPixelFormat>,
     motion: Option<MTLPixelFormat>,
     output: (MTLPixelFormat, usize, usize),
-    content: (usize, usize),
+    range: InputRange,
     auto_exposure: bool,
     reactive_mask: bool,
 }
@@ -403,7 +440,9 @@ pub(crate) fn upscale(host: &Host, commands: &ProtocolObject<dyn MTLCommandBuffe
             && mask.0.textureType() == objc2_metal::MTLTextureType::Type2D
             && t(mask) == (MTLPixelFormat::R8Unorm, cw, ch)
     });
-    let key = Key { reactive_mask: reactive.is_some(), color: t(color), depth: depth.map(|d| d.0.pixelFormat()), motion: motion.map(|m| m.0.pixelFormat()), output: t(output), content, auto_exposure: up.exposure == 0 && up.context_flags & (1 << 5) != 0 };
+    let limits = if content != (cw, ch) { device_scale_limits(host) } else { None };
+    let range = input_range((cw, ch), content, (output.0.width(), output.0.height()), limits);
+    let key = Key { reactive_mask: reactive.is_some(), color: t(color), depth: depth.map(|d| d.0.pixelFormat()), motion: motion.map(|m| m.0.pixelFormat()), output: t(output), range, auto_exposure: up.exposure == 0 && up.context_flags & (1 << 5) != 0 };
     let mut scaler = SCALER.lock().unwrap_or_else(|e| e.into_inner());
     if scaler.as_ref().is_none_or(|s| s.key != key) {
         let temporal = (depth.is_some() && motion.is_some()).then(|| make_temporal(host, &key)).flatten();
@@ -471,6 +510,7 @@ pub(crate) fn upscale(host: &Host, commands: &ProtocolObject<dyn MTLCommandBuffe
 }
 
 fn make_temporal(host: &Host, key: &Key) -> Option<(Retained<AnyObject>, bool)> {
+    if key.range == InputRange::SpatialOnly { return None; }
     // SAFETY: MetalFX's documented class and selectors; a live device.
     unsafe {
         let device: &ProtocolObject<dyn objc2_metal::MTLDevice> = &host.device;
@@ -488,11 +528,11 @@ fn make_temporal(host: &Host, key: &Key) -> Option<(Retained<AnyObject>, bool)> 
         let _: () = msg_send![&*d, setMotionTextureFormat: key.motion?];
         let _: () = msg_send![&*d, setOutputTextureFormat: key.output.0];
         let _: () = msg_send![&*d, setAutoExposureEnabled: Bool::new(key.auto_exposure)];
-        if key.content != (key.color.1, key.color.2) {
+        if let InputRange::Dynamic { min, max } = key.range {
             // (Dynamic resolution: the content may be smaller than the input texture.)
             let _: () = msg_send![&*d, setInputContentPropertiesEnabled: Bool::YES];
-            let _: () = msg_send![&*d, setInputContentMinScale: key.output.1 as f32 / key.color.1 as f32];
-            let _: () = msg_send![&*d, setInputContentMaxScale: 3.0f32];
+            let _: () = msg_send![&*d, setInputContentMinScale: min];
+            let _: () = msg_send![&*d, setInputContentMaxScale: max];
         }
         if key.reactive_mask {
             let _: () = msg_send![&*d, setReactiveMaskTextureEnabled: Bool::YES];
@@ -551,6 +591,17 @@ mod tests {
         commands.waitUntilCompleted();
         assert_eq!(commands.status(), objc2_metal::MTLCommandBufferStatus::Completed);
         made
+    }
+
+    #[test]
+    fn dynamic_content_reuses_a_descriptor_inside_device_limits() {
+        let output = (1920, 1080);
+        let select = |content| input_range(output, content, output, Some((1.0, 2.0)));
+        assert_eq!(select((1280, 720)), InputRange::Dynamic { min: 1.0, max: 2.0 });
+        assert_eq!(select((1280, 720)), select((960, 540)));
+        assert_eq!(select((960, 500)), InputRange::SpatialOnly);
+        assert_eq!(select(output), InputRange::Fixed);
+        assert_eq!(input_range(output, (960, 540), output, None), InputRange::SpatialOnly);
     }
 
     #[test]

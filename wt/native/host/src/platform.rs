@@ -49,13 +49,13 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSEvent, NSMenu, NSMenuItem,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSBackingStoreType, NSColor, NSEvent, NSMenu, NSMenuItem,
     NSResponder, NSScreen, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSActivityOptions, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSTimer,
 };
-use objc2_quartz_core::CAMetalLayer;
+use objc2_quartz_core::{CAMetalLayer, CATextLayer, CATransaction};
 use xenora_host::services::sys_misc;
 
 /// Ends the process now: see the module notes for why not through `exit`.
@@ -83,6 +83,7 @@ struct HudSample {
 
 /// Live performance telemetry state kept on the AppKit main thread (`XH_TITLE_HUD`, default on).
 struct HudState {
+    overlay: Retained<CATextLayer>,
     enabled: bool,
     base_title: String,
     ram_total_bytes: u64,
@@ -169,8 +170,23 @@ fn format_hud_title(
     )
 }
 
+fn monitor_text(frames: u64, presented: u64, seconds: f64, gpu_ms: f64, cpu_pct: f64, ram_bytes: u64) -> String {
+    let native = frames as f64 / seconds;
+    let shown = presented as f64 / seconds;
+    let timing = if frames == 0 { "—".to_owned() } else { format!("{:.1} ms", 1000.0 / native) };
+    let ram_gib = ram_bytes as f64 / (1u64 << 30) as f64;
+    format!("  Native {native:.1} FPS  ·  {timing}\n  Shown {shown:.1} FPS  ·  GPU {gpu_ms:.1} ms\n  CPU {cpu_pct:.0}%  ·  RAM {ram_gib:.1} GiB")
+}
+
 impl HudState {
-    fn new(base_title: String) -> Self {
+    fn new(base_title: String, layer: &CAMetalLayer) -> Self {
+        let overlay = CATextLayer::new();
+        overlay.setFontSize(13.0);
+        overlay.setForegroundColor(Some(&NSColor::whiteColor().CGColor()));
+        overlay.setBackgroundColor(Some(&NSColor::colorWithWhite_alpha(0.04, 0.85).CGColor()));
+        overlay.setCornerRadius(5.0);
+        overlay.setHidden(std::env::var("XH_PERF_MONITOR").is_ok_and(|v| v == "0"));
+        layer.addSublayer(&overlay);
         let now = std::time::Instant::now();
         let (ram_total_bytes, ncpus) = system_ram_and_cpus();
         let snap = victory_gpu::metal::hud_snapshot();
@@ -184,6 +200,7 @@ impl HudState {
             cpu_micros: process_cpu_micros(),
         });
         Self {
+            overlay,
             enabled: title_hud_enabled(),
             base_title,
             ram_total_bytes,
@@ -194,7 +211,7 @@ impl HudState {
     }
 
     fn tick(&mut self, window: &NSWindow) {
-        if !self.enabled {
+        if !self.enabled && self.overlay.isHidden() {
             return;
         }
         let now = std::time::Instant::now();
@@ -232,9 +249,6 @@ impl HudState {
         } else if d_frames > 0 {
             let fps = d_frames as f64 / dt;
             (fps, None, (dt * 1000.0) / d_frames as f64)
-        } else if snap.last_frame_us > 0 {
-            let ms = snap.last_frame_us as f64 / 1000.0;
-            (1000.0 / ms, None, ms)
         } else {
             (0.0, None, 0.0)
         };
@@ -259,7 +273,19 @@ impl HudState {
             snap.vram_bytes,
             snap.vram_budget_bytes,
         );
-        window.setTitle(&NSString::from_str(&title));
+        if self.enabled {
+            window.setTitle(&NSString::from_str(&title));
+        }
+        if !self.overlay.isHidden() {
+            let text = monitor_text(d_frames, d_presented, dt, gpu_ms, cpu_pct, ram_bytes);
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            self.overlay.setContentsScale(window.backingScaleFactor());
+            self.overlay.setFrame(NSRect::new(NSPoint::new(10.0, 10.0), NSSize::new(220.0, 57.0)));
+            // SAFETY: CATextLayer accepts an NSString and copies the value.
+            unsafe { self.overlay.setString(Some(&NSString::from_str(&text))) };
+            CATransaction::commit();
+        }
     }
 }
 
@@ -438,6 +464,7 @@ fn open(mtm: MainThreadMarker, info: &sys_misc::WindowInfo) {
         window.windowNumber(),
         victory_gpu::metal::backend(),
     );
+    let hud = HudState::new(base_title, &layer);
     SHOWN.with(|s| {
         *s.borrow_mut() = Some(Shown {
             hwnd: info.hwnd,
@@ -445,7 +472,7 @@ fn open(mtm: MainThreadMarker, info: &sys_misc::WindowInfo) {
             _layer: layer,
             opened: std::time::Instant::now(),
             captured: false,
-            hud: HudState::new(base_title),
+            hud,
             drawable: pixels,
             picture,
         })
@@ -574,7 +601,16 @@ define_class!(
         }
 
         #[unsafe(method(keyDown:))]
-        fn key_down(&self, _event: &NSEvent) {
+        fn key_down(&self, event: &NSEvent) {
+            if event.keyCode() == 0x65 && !event.isARepeat() {
+                SHOWN.with(|s| {
+                    if let Some(shown) = s.borrow().as_ref() {
+                        let layer = &shown.hud.overlay;
+                        layer.setHidden(!layer.isHidden());
+                    }
+                });
+                return;
+            }
             if sys_misc::mouse_captured() && release_keys_held() {
                 release_pointer();
             }
@@ -929,7 +965,15 @@ pub fn shown() -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_hud_title, process_cpu_micros, process_ram_bytes, sizes, system_ram_and_cpus};
+    use super::{drawable_for, format_hud_title, monitor_text, process_cpu_micros, process_ram_bytes, sizes, system_ram_and_cpus};
+
+    #[test]
+    fn monitor_shows_rendered_and_presented_rates() {
+        let text = monitor_text(15, 30, 1.0, 25.0, 30.0, 2 << 30);
+        assert!(text.contains("Native 15.0 FPS  ·  66.7 ms") && text.contains("Shown 30.0 FPS"));
+        assert!(text.contains("GPU 25.0 ms") && text.contains("RAM 2.0 GiB"));
+        assert!(monitor_text(0, 0, 1.5, 0.0, 0.0, 0).contains("Native 0.0 FPS  ·  —"));
+    }
 
     #[test]
     fn the_drawable_is_the_requested_size_when_it_fits() {
