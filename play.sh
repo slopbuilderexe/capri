@@ -21,6 +21,10 @@ export XH_STATE_DIR="$STATE"
 : "${XH_CONSOLE_MODE:=0x60}"; export XH_CONSOLE_MODE
 : "${XH_TITLE_RENDER_SCALE:=0.4448}"; export XH_TITLE_RENDER_SCALE
 
+if [ -z "${XH_METALIRCONVERTER:-}" ] && [ -f "$ROOT/Capri.app/Contents/Resources/Runtime/libmetalirconverter.dylib" ]; then
+  export XH_METALIRCONVERTER="$ROOT/Capri.app/Contents/Resources/Runtime/libmetalirconverter.dylib"
+fi
+
 # Shader Compiler & Cache (reboot-persistent Metal compiler version key + automatic hard-link carry-over)
 : "${XH_SHADER_BACKEND:=air}"; export XH_SHADER_BACKEND
 : "${XH_SHADER_METAL_CACHE:=$ROOT/analysis/shaders/shader-metal-cache}"; export XH_SHADER_METAL_CACHE

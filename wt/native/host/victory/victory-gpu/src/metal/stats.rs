@@ -619,7 +619,7 @@ pub fn hud_snapshot() -> HudSnapshot {
 
 // Sample once per real game present. Interpolated drawables never call frame().
 const TARGET_US: u64 = 1_000_000 / 15;
-static REDUCE_BACKGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LATE_WORLD_FRAMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn native_target_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -627,7 +627,11 @@ fn native_target_enabled() -> bool {
 }
 
 pub(crate) fn reduce_background() -> bool {
-    REDUCE_BACKGROUND.load(Relaxed)
+    native_target_enabled() && late_world_frames()
+}
+
+pub(crate) fn late_world_frames() -> bool {
+    LATE_WORLD_FRAMES.load(Relaxed)
 }
 
 #[derive(Default)]
@@ -681,16 +685,15 @@ fn frame_time() {
     if let Some(before) = times.2.replace(now) {
         let us = now.duration_since(before).as_micros().min(u128::from(u64::MAX)) as u64;
         LAST_FRAME_US.store(us, Relaxed);
-        if native_target_enabled() {
-            static BUDGET: Mutex<FrameBudget> = Mutex::new(FrameBudget { reduced: false, streak: 0 });
-            let in_world = world();
-            let mut budget = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
-            budget.observe(us, in_world);
-            REDUCE_BACKGROUND.store(budget.reduced, Relaxed);
-            if in_world {
-                add(&C.target_world_frames, 1);
-                if us <= TARGET_US { add(&C.target_frames_on_time, 1); }
-            }
+        static BUDGET: Mutex<FrameBudget> = Mutex::new(FrameBudget { reduced: false, streak: 0 });
+        let in_world = world();
+        let mut budget = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        budget.observe(us, in_world);
+        LATE_WORLD_FRAMES.store(budget.reduced, Relaxed);
+        drop(budget);
+        if native_target_enabled() && in_world {
+            add(&C.target_world_frames, 1);
+            if us <= TARGET_US { add(&C.target_frames_on_time, 1); }
         }
         let tenths = (us / 100).min(u64::from(u32::MAX)) as u32;
         times.3 = times.3.max(tenths);

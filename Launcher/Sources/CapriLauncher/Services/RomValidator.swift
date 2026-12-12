@@ -316,7 +316,7 @@ enum RomValidator {
                 id: "metalirconverter",
                 label: "Metal Shader Converter (libmetalirconverter)",
                 detail: isBundledDylib
-                    ? "Embedded inside app bundle — works with zero extra tools installed"
+                    ? "Embedded in Capri.app: \(dylibPath)"
                     : "Found system library at \(dylibPath)",
                 required: true,
                 severity: .ok,

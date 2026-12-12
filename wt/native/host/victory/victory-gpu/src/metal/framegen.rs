@@ -97,7 +97,7 @@ pub(crate) fn shot_enabled() -> bool {
 }
 
 /// Optional upper bound on the delay to the real frame. By default use the
-/// measured native interval, including at low native frame rates.
+/// measured native interval; slow MVFG batches use a shorter default deadline.
 fn max_pace_budget() -> Option<Duration> {
     static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
     *LIMIT.get_or_init(|| {
@@ -110,6 +110,34 @@ fn pace_step(native: Duration, remaining: u32, limit: Option<Duration>) -> Durat
     // The first generated frame is already on its way to the display.
     let step = native / (remaining + 1);
     limit.map_or(step, |budget| step.min(budget / remaining))
+}
+
+/// MVFG interpolates between two *completed* native frames. At long frame
+/// intervals, drawing every older pose adds both GPU work and presentation lag.
+struct MvfgPlan {
+    times: [f32; super::mvfg::MAX_GENERATED],
+    count: usize,
+    step: Duration,
+}
+
+fn mvfg_plan(factor: u8, elapsed: Duration, smoothed: Duration, limit: Option<Duration>, paced: bool) -> MvfgPlan {
+    let slow = elapsed.max(smoothed) >= Duration::from_millis(100);
+    let count = if slow { 1 } else { usize::from(factor - 1) };
+    let step = if slow {
+        (elapsed / 2).min(limit.unwrap_or(Duration::from_millis(16)))
+    } else {
+        pace_step(smoothed, count as u32, limit)
+    };
+    let mut times = [0.0; super::mvfg::MAX_GENERATED];
+    for (index, t) in times[..count].iter_mut().enumerate() {
+        *t = if slow && !elapsed.is_zero() {
+            // Show a pose one presentation slot behind the latest input.
+            1.0 - step.as_secs_f32() / elapsed.as_secs_f32()
+        } else {
+            (index + 1) as f32 / f32::from(factor)
+        };
+    }
+    MvfgPlan { times, count, step: if paced { step } else { Duration::ZERO } }
 }
 
 /// `XH_GPU_FRAMEGEN_PACE` (default `true`; `0` or `off` presents `F_N` immediately after `F_{N-0.5}`).
@@ -637,8 +665,8 @@ pub(crate) struct SceneResult {
     /// Frame N's HUD-free 3D scene texture (`scene_w x scene_h`).
     pub(crate) curr_scene: Texture,
     /// Present when FrameGen generated intermediate frame(s) (`F_{N-k/M}` in chronological order):
-    /// `(interp_scene_textures, smoothed_frame_dt_seconds)`.
-    pub(crate) interpolated: Option<(Vec<Texture>, f32)>,
+    /// `(interp_scene_textures, time_between_presentations)`.
+    pub(crate) interpolated: Option<(Vec<Texture>, Duration)>,
 }
 
 /// Encodes `MTLFXFrameInterpolator` into `commands` (no encoder open) when consecutive 3D world
@@ -701,6 +729,8 @@ pub(crate) fn finish_scene_and_interpolate(
             let depth_b = state.depth_ring[cap.slot].as_ref().unwrap().tex.clone();
             let mv_b = state.motion_ring[cap.slot].as_ref().unwrap().tex.clone();
             let up_a = state.prev_up.unwrap();
+            let plan = mvfg_plan(factor, Duration::from_secs_f32(measured_dt_s),
+                Duration::from_secs_f32(ema_dt_s), max_pace_budget(), pace_enabled());
             super::mvfg::encode(
                 host,
                 commands,
@@ -714,10 +744,10 @@ pub(crate) fn finish_scene_and_interpolate(
                 &up_a,
                 &cap.up,
                 (w, h),
-                factor,
+                &plan.times[..plan.count],
                 false,
             )
-            .map(|frames| (frames, ema_dt_s))
+            .map(|frames| (frames, plan.step))
         } else {
             None
         };
@@ -830,7 +860,10 @@ pub(crate) fn finish_scene_and_interpolate(
 
     // `_MFXFrameInterpolatorEffect` warms its internal 3-frame optical-flow history on calls 1..=3
     // (copying `curr_scene` to `outputTexture`) and generates true midpoint frames from call 4 on.
-    let interpolated = (can_interpolate && state.encoded_since_reset >= 4).then_some((vec![interp_tex], ema_dt_s));
+    let interpolated = (can_interpolate && state.encoded_since_reset >= 4).then(|| {
+        let step = if pace_enabled() { pace_step(Duration::from_secs_f32(ema_dt_s), 1, max_pace_budget()) } else { Duration::ZERO };
+        (vec![interp_tex], step)
+    });
     Some(SceneResult { curr_scene, interpolated })
 }
 
@@ -1049,16 +1082,11 @@ pub(crate) fn schedule_paced_batch(
     layer: Shared<CAMetalLayer>,
     render_cmd: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     staged_frames: Vec<Texture>,
-    ema_dt_s: f32,
+    step: Duration,
 ) {
     let Some(pacer) = ensure_pacer() else { return };
     let n = staged_frames.len();
     if n == 0 { return; }
-    let step = if pace_enabled() {
-        pace_step(Duration::from_secs_f32(ema_dt_s), n as u32, max_pace_budget())
-    } else {
-        Duration::ZERO
-    };
     let ready_at = Arc::new(OnceLock::new());
     let mut st = pacer.state.lock().unwrap_or_else(|e| e.into_inner());
     if st.closing { return; }
@@ -1119,6 +1147,28 @@ pub(crate) fn wait_idle() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_mvfg_uses_one_recent_pose_and_bounds_the_real_frame_delay() {
+        for factor in 2..=6 {
+            for ms in [167, 200] {
+                let gap = Duration::from_millis(ms);
+                let plan = mvfg_plan(factor, gap, Duration::from_millis(33), None, true);
+                assert_eq!(plan.count, 1);
+                assert_eq!(plan.step, Duration::from_millis(16));
+                assert!(((1.0 - plan.times[0]) * ms as f32 - 16.0).abs() < 0.001);
+                let immediate = mvfg_plan(factor, gap, gap, None, false);
+                assert_eq!(immediate.step, Duration::ZERO);
+                assert_eq!(immediate.count, 1);
+            }
+        }
+        let gap = Duration::from_millis(200);
+        assert_eq!(mvfg_plan(6, gap, gap, Some(Duration::from_millis(8)), true).step, Duration::from_millis(8));
+        let fast = Duration::from_millis(30);
+        let recovered = mvfg_plan(3, fast, fast, None, true);
+        assert_eq!(&recovered.times[..recovered.count], &[1.0 / 3.0, 2.0 / 3.0]);
+        assert_eq!(recovered.step, Duration::from_millis(10));
+    }
 
     #[test]
     fn pacing_divides_a_native_frame_interval_into_display_slots() {

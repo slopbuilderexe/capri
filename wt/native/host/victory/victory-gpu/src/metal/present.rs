@@ -732,6 +732,8 @@ fn show(host: &Host, planes: u32, parameters: *const u8, frame: u64, options: Op
         // only when one is free, which waits for the GPU and the display when
         // they are behind.)
         let drawable_started = super::exec::retire::counters_on().then(std::time::Instant::now);
+        // Revoke stale paced work before competing for the next drawable.
+        let can_interpolate = !wire_on && super::framegen::on() && super::framegen::begin_native_present();
         let drawable = window.layer.nextDrawable();
         if let Some(started) = drawable_started {
             add(&C.present_drawable_micros, started.elapsed().as_micros() as u64);
@@ -744,7 +746,6 @@ fn show(host: &Host, planes: u32, parameters: *const u8, frame: u64, options: Op
             }
             return plane_only();
         };
-        let can_interpolate = !wire_on && super::framegen::on() && super::framegen::begin_native_present();
         let target = drawable.texture();
         let (dw, dh) = (target.width() as u32, target.height() as u32);
         let place = fit((source[2] - source[0], source[3] - source[1]), (dw, dh));
@@ -791,7 +792,7 @@ fn show(host: &Host, planes: u32, parameters: *const u8, frame: u64, options: Op
 
                 if let Some(fg) = super::framegen::finish_scene_and_interpolate(host, &commands, scene_size, can_interpolate) {
                     let debug_bars = overlay.then(|| bars(frame, dw));
-                    if let Some((interp_frames, ema_dt_s)) = fg.interpolated
+                    if let Some((interp_frames, present_step)) = fg.interpolated
                         && !interp_frames.is_empty()
                         && let Some(staged_batch) = super::framegen::acquire_staged_batch(host, (dw, dh), interp_frames.len())
                     {
@@ -850,7 +851,7 @@ fn show(host: &Host, planes: u32, parameters: *const u8, frame: u64, options: Op
                             window.layer.clone(),
                             commands.clone(),
                             staged_batch,
-                            ema_dt_s,
+                            present_step,
                         );
                         if !sampling {
                             return None;

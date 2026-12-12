@@ -231,7 +231,7 @@ enum EnvCatalog {
         EnvVarDefinition(
             key: "XH_GPU_FRAMEGEN_PACE",
             title: "Frame Generation Pacing",
-            oneLiner: "Spaces generated frames across each native frame interval and keeps the game clock at real time.",
+            oneLiner: "Spaces generated frames on the display. At low native FPS, MVFG shortens the wait for the newest real frame.",
             category: .displayGraphics,
             control: .toggle(onValue: "1", offValue: "0"),
             recommendedValue: "1",
@@ -803,7 +803,7 @@ enum EnvCatalog {
         EnvVarDefinition(
             key: "XH_CLOCK_PACE_MS",
             title: "Frame Pacing Target",
-            oneLiner: "Maximum game time per native frame. Frame Generation Pacing uses the real-time clock when frame generation is on.",
+            oneLiner: "Maximum game time per native frame. Frame generation uses the real-time clock regardless of display pacing.",
             category: .memoryPacing,
             control: .picker([
                 EnvOption(value: "100", label: "100 ms (world at real speed)"),

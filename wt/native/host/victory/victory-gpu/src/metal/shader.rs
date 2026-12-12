@@ -726,6 +726,35 @@ fn metallib_override(stage: Stage, hash: &str) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
+/// A native compute kernel is optional. Keep the translated library and its own
+/// entry point together until Metal accepts the replacement on this device.
+fn load_with_override<T>(
+    info: &mut xsm::MetalShader,
+    native: Option<Vec<u8>>,
+    direct: bool,
+    hash: &str,
+    mut load: impl FnMut(&xsm::MetalShader) -> Result<T, String>,
+) -> Result<T, Unavailable> {
+    let Some(bytes) = native else { return load(info).map_err(Unavailable::Library) };
+    let entry = if direct { victory_shader::emit::MSL_ENTRY_DIRECT } else { victory_shader::emit::MSL_ENTRY };
+    let translated_bytes = std::mem::replace(&mut info.metallib, bytes);
+    let translated_entry = std::mem::replace(&mut info.entry_point, entry.to_owned());
+    match load(info) {
+        Ok(function) => Ok(function),
+        // Both library loaders prefix this Metal call themselves. Its OS error text
+        // can be localized. Missing entry points and specialization errors stay visible.
+        Err(error) if error.starts_with("newLibraryWithData:") => {
+            tracing::warn!(hash, direct, %error, "Metal rejected the native compute kernel; trying the translated shader");
+            info.metallib = translated_bytes;
+            info.entry_point = translated_entry;
+            load(info).map_err(|retry| Unavailable::Library(format!(
+                "native compute kernel {hash}: {error}; translated shader: {retry}"
+            )))
+        }
+        Err(error) => Err(Unavailable::Library(error)),
+    }
+}
+
 /// `linked`: the name the linked form's vertex cap is kept under, and the
 /// outputs its pixel program reads ([`translate_mesh_linked`]).
 fn make(host: &Host, stage: Stage, hash: &str, container: &[u8], linked: Option<(&str, &[(String, u32)])>, rect: Option<u32>, dual: bool) -> Result<MetalShader, Unavailable> {
@@ -754,12 +783,7 @@ fn make(host: &Host, stage: Stage, hash: &str, container: &[u8], linked: Option<
         super::direct::draws()
     };
     let mut info = translated(hash, container, stage, cap, link, rect, dual, direct)?;
-    if let Some(bytes) = over {
-        tracing::info!(hash, bytes = bytes.len(), direct, "XH_GPU_METALLIB_DIR: loaded override compute metallib");
-        info.metallib = bytes;
-        info.entry_point = if direct { victory_shader::emit::MSL_ENTRY_DIRECT } else { victory_shader::emit::MSL_ENTRY }.to_owned();
-    }
-    let (mut function, mut spilled_metallib) = library(host, &info).map_err(Unavailable::Library)?;
+    let (mut function, mut spilled_metallib) = load_with_override(&mut info, over, direct, hash, |shader| library(host, shader))?;
     if fit && known.is_none() {
         // Metal refuses a mesh whose outputs at the declared maxima pass
         // its 32 KiB (757 of the world's pipelines, the ground and the
@@ -1361,6 +1385,50 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn native_kernel_rejection_retries_the_matching_translated_library() {
+        let mut shader = xsm::MetalShader {
+            stage: Stage::Compute, metallib: vec![1], entry_point: "translated".into(),
+            reflection: xsm::Reflection {
+                shader_type: "Compute".into(), entry_point: "translated".into(), needs_function_constants: false,
+                function_constants: vec![], top_level: vec![], stage: xsm::StageInfo::Compute { threads: [8, 1, 1] },
+            },
+            reflection_json: String::new(),
+            root_signature: xsm::HostRootSignature { params: vec![], static_samplers: vec![], flags: 0 },
+            arguments: xsm::ArgumentLayout { entries: vec![], size: 0 },
+            resources: vec![], host: Default::default(), dxil_len: 0, timing: Default::default(),
+        };
+        let original = shader.clone();
+        let refusal = "newLibraryWithData: This library is using a deployment target (0x00020009) that is not supported on this OS.";
+        let mut calls = 0;
+        let accepted = load_with_override(&mut shader, Some(vec![2]), true, "id", |candidate| {
+            calls += 1;
+            if calls == 1 {
+                assert_eq!(candidate.metallib, [2]);
+                assert_eq!(candidate.entry_point, victory_shader::emit::MSL_ENTRY_DIRECT);
+                Err(refusal.to_owned())
+            } else {
+                assert_eq!(candidate, &original);
+                Ok("translated function")
+            }
+        }).unwrap();
+        assert_eq!((accepted, calls), ("translated function", 2));
+        assert_eq!(shader, original);
+        let error = load_with_override(&mut shader, Some(vec![2]), false, "id", |s| {
+            Err::<(), _>(if s.metallib == [2] { refusal } else { "translation rejected" }.to_owned())
+        }).unwrap_err().to_string();
+        assert!(error.contains(refusal) && error.contains("translation rejected"));
+        let mut calls = 0;
+        assert!(load_with_override(&mut shader, Some(vec![3]), false, "id", |_| {
+            calls += 1;
+            Err::<(), _>("missing entry point".into())
+        }).is_err());
+        assert_eq!(calls, 1);
+        let accepted_entry = load_with_override(&mut shader, Some(vec![4]), false, "id", |s| Ok(s.entry_point.clone())).unwrap();
+        assert_eq!(accepted_entry, victory_shader::emit::MSL_ENTRY);
+        assert_eq!(shader.metallib, [4]);
+    }
 
     #[test]
     fn reasons_are_what_is_counted() {

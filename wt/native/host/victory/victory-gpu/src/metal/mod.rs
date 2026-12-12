@@ -87,9 +87,9 @@ pub(crate) mod heaps;
 pub(crate) mod lit;
 pub(crate) mod framegen;
 
-/// The display pacer supplies the visual cadence while simulation uses wall time.
-pub fn frame_pacing_enabled() -> bool {
-    framegen::on() && framegen::pace_enabled()
+/// Generated display frames never count toward guest simulation time.
+pub fn frame_generation_enabled() -> bool {
+    framegen::on()
 }
 
 pub(crate) mod mvfg;

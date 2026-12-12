@@ -32,7 +32,7 @@ rustc +stable --version
 
 For **Game Porting Toolkit 4.0 beta 4**, mount the downloaded disk image before building Capri. The packager extracts Apple’s ARM64-compatible macOS Metal Shader Converter from the mounted volume and embeds it in the app. You can eject the image after packaging. The native AIR renderer uses the converter for shaders that need the DXIL fallback. [Apple Game Porting Toolkit](https://developer.apple.com/games/game-porting-toolkit/)
 
-If the image is unmounted, the build uses the converter installed at `/usr/local/lib/libmetalirconverter.dylib`. To choose a specific version, set `XH_METALIRCONVERTER` to the full path of its macOS dylib before building.
+If the image is unmounted, the default build can use the installed converter at `/usr/local/lib/libmetalirconverter.dylib` only when its checksum matches beta 4. Packaged Play and shader preparation use the embedded dylib. A `compiler key` line ending in `/usr/bin/metal` identifies Apple’s separate Metal compiler. To choose a specific version, set `XH_METALIRCONVERTER` to the full path of its macOS dylib before building.
 
 ### 2. Clone Capri and build FEXCore
 
@@ -106,9 +106,13 @@ Press **F9** during play (**Fn+F9** on keyboards that use media keys) to show or
 
 On Macs with limited unified memory, Capri reuses shared buffers for texture change checks and releases idle texture upload buffers as GPU memory pressure rises. This happens automatically at your chosen texture quality. To compare performance between builds, use the same scene, render scale and MetalFX profile, and compare **Native** FPS and frame time.
 
+MVFG treats the selected multiplier as a maximum. When the latest or smoothed native frame interval reaches 100 ms, it generates one frame near the newest pose and schedules the real frame at most 16 ms later by default. The selected multiplier resumes when both intervals recover. Frame generation uses real time for the game clock with display pacing on or off. Input still updates at the native game rate.
+
 With the default gameplay bindings, hold **Shift** while moving with **WASD** to sprint. Release Shift and press it again while moving to send another left-stick click. If your in-game layout uses A for sprint, select **Settings → Keyboard Sprint Mode → Tap A repeatedly** or **Hold A** to match. You can rebind **Sprint** in the launcher.
 
 Select **Native 15 FPS Target** to render at 640×360 with Metal ray tracing and upscale to 1280×720. Selecting it turns frame generation off. The runtime reduces background texture work after three late world frames and restores it after eight frames at or below 60 ms. The game log reports how many real world frames met the 66.7 ms target.
+
+With a texture pool of 2048 MiB or less, three consecutive gameplay frames over 66.7 ms also slow background texture upgrades in other presets. Visible textures can take longer to reach full detail during fast movement. Normal streaming resumes after eight consecutive gameplay frames at or below 60 ms, or on returning to the front end.
 
 On Series S, the launcher sizes internal render targets within 1344×756, the largest dimensions validated by the project’s gameplay runs. At 1080p output the maximum scale is 70%. At 1280×720 output it is 100%. With upscaling disabled, the launcher fits the output itself within those internal dimensions. These are starting settings for tuning, and performance varies by game scene.
 

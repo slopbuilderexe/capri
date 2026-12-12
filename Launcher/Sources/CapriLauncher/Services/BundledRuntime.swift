@@ -16,6 +16,10 @@ struct BundledRuntimeInfo {
 }
 
 enum BundledRuntime {
+    static var isAppBundle: Bool {
+        Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+    }
+
     static let systemMetalConverterPaths = [
         "/usr/local/lib/libmetalirconverter.dylib",
         "/opt/homebrew/lib/libmetalirconverter.dylib"
@@ -84,13 +88,14 @@ enum BundledRuntime {
         return entries.filter { $0.hasSuffix(".metallib") }.count
     }
 
-    /// Resolves the best available libmetalirconverter.dylib: prefers the bundled copy
-    /// so the app works identically on clean Macs without Apple's Metal Shader Converter installed.
+    /// Packaged launches require the embedded converter. An unpackaged developer
+    /// launcher can use a local installation.
     static func resolvedMetalConverterPath() -> String? {
         let bundled = inspect()
         if let path = bundled.metalIRConverterPath {
             return path
         }
+        guard !isAppBundle else { return nil }
         let fm = FileManager.default
         for p in systemMetalConverterPaths where fm.fileExists(atPath: p) {
             return p

@@ -2500,11 +2500,6 @@ impl Mirror {
         /// nothing was ever seen to read, after this many since it was made.
         const COLD_FRAMES: u32 = 45;
         const UNSEEN_FRAMES: u32 = 150;
-        /// Promotions a frame, in bytes (their uploads are this frame's).
-        const PROMOTE_BYTES: u64 = 64 << 20;
-        // Each change also rebuilds every descriptor that holds the texture.
-        // Bound small-texture bursts independently of their upload byte count.
-        const MAX_CHANGES_PER_DIRECTION: u64 = 96;
         // (Stage 3 of direct bind: binds stamp what they read in the mirror of the ids'
         // heap; the mirror of the title's heap, passed over only for the hand-written
         // kernels that read it, has no stamps and regulates nothing.)
@@ -2515,7 +2510,11 @@ impl Mirror {
         if budget == 0 {
             return;
         }
-        let reduced = super::stats::reduce_background();
+        // Small texture pools repeatedly recycle detail in dense scenes. Pace this
+        // work from native frame times, including outside the Native 15 preset.
+        let reduced = super::stats::reduce_background()
+            || (budget <= 2048 << 20 && super::stats::late_world_frames());
+        let (change_limit, byte_limit) = if reduced { (12, 8 << 20) } else { (96, 64 << 20) };
         let sliced = kept_slice::sliced(frame);
         // Rotating slices must still advance every frame; only space out full scans.
         // Rebalancing existing detail is optional. New descriptors, uploads for
@@ -2588,9 +2587,19 @@ impl Mirror {
         // (The most lately read first, the smaller first among those.)
         wanted.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         let (mut promoted, mut promoted_bytes, mut short, mut promoted_unread) = (0u64, 0u64, 0u64, 0u64);
+        let mut largest_blocked = 0;
         for &(_, bytes, key) in &wanted {
-            if bytes > room || promoted >= MAX_CHANGES_PER_DIRECTION || promoted_bytes >= PROMOTE_BYTES {
-                short += bytes;
+            if promoted >= change_limit || promoted_bytes >= byte_limit {
+                break;
+            }
+            if !promotion_fits_batch(bytes, promoted, promoted_bytes, byte_limit) {
+                continue;
+            }
+            if bytes > room {
+                if bytes <= budget / 100 * 95 {
+                    short += bytes;
+                    largest_blocked = largest_blocked.max(bytes);
+                }
                 continue;
             }
             if slots.by_texture.get(&key).is_some_and(|held| held.texture.promote()) {
@@ -2613,10 +2622,10 @@ impl Mirror {
             let mut spare = spare;
             unread.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
             for &(_, bytes, key) in &unread {
-                if promoted >= MAX_CHANGES_PER_DIRECTION || promoted_bytes >= PROMOTE_BYTES {
+                if promoted >= change_limit || promoted_bytes >= byte_limit {
                     break;
                 }
-                if bytes > spare {
+                if bytes > spare || !promotion_fits_batch(bytes, promoted, promoted_bytes, byte_limit) {
                     continue;
                 }
                 if slots.by_texture.get(&key).is_some_and(|held| held.texture.promote()) {
@@ -2631,13 +2640,16 @@ impl Mirror {
         // promotions at most: the rest is asked for again), and back under
         // the budget if it is passed.
         let over = if effective >= budget { effective - budget / 100 * 92 } else { 0 };
-        let need = reclaim_for_promotions(short, room, PROMOTE_BYTES) + over;
+        let reclaim_limit = if promoted >= change_limit { 0 } else {
+            byte_limit.saturating_sub(promoted_bytes).max(if promoted == 0 { largest_blocked } else { 0 })
+        };
+        let need = reclaim_for_promotions(short, room, reclaim_limit) + over;
         let (mut demotions, mut freed) = (0u64, 0u64);
         if need != 0 && (slots.evict_checked_frame == 0 || frame >= slots.evict_checked_frame.saturating_add(6)) {
             slots.evict_checked_frame = frame;
             cold.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(b.2.cmp(&a.2)));
             for &(_, _, bytes, key) in &cold {
-                if freed >= need || (demotions >= MAX_CHANGES_PER_DIRECTION && freed >= over) {
+                if freed >= need || (demotions >= change_limit && freed >= over) {
                     break;
                 }
                 if slots.by_texture.get(&key).is_some_and(|held| held.texture.demote()) {
@@ -2655,6 +2667,8 @@ impl Mirror {
                 read_lately_mb = hot_bytes >> 20,
                 small = demoted,
                 wanted = wanted.len(),
+                reduced,
+                change_limit,
                 promoted,
                 of_which_unread = promoted_unread,
                 small_unread = demoted.saturating_sub(wanted.len() as u64),
@@ -6419,6 +6433,11 @@ fn kept_look() -> bool {
 /// Host textures the view heap's entries keep ([`Mirror::look_at_held`]).
 pub(crate) static HELD: AtomicU64 = AtomicU64::new(0);
 
+// Allow one large texture to make progress even when it exceeds a frame's allowance.
+fn promotion_fits_batch(bytes: u64, promoted: u64, used: u64, limit: u64) -> bool {
+    promoted == 0 || bytes <= limit.saturating_sub(used)
+}
+
 /// Space missing for the next frame's promotion batch after using the remaining headroom.
 fn reclaim_for_promotions(waiting: u64, room: u64, batch_bytes: u64) -> u64 {
     waiting.min(batch_bytes).saturating_sub(room)
@@ -6969,6 +6988,14 @@ mod tests {
             layout: 0,
             flags,
         }
+    }
+
+    #[test]
+    fn promotion_batch_accepts_a_single_large_texture_and_bounds_subsequent_work() {
+        assert!(promotion_fits_batch(12, 0, 0, 8));
+        assert!(!promotion_fits_batch(2, 1, 12, 8));
+        assert!(!promotion_fits_batch(6, 1, 3, 8));
+        assert!(promotion_fits_batch(5, 1, 3, 8));
     }
 
     #[test]

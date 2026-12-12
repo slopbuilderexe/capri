@@ -8,6 +8,12 @@ exact revision and known limitations.
 
 ### Fixed
 
+- If Metal rejects a bundled compute kernel during warm-up or gameplay, Capri retries with the translated shader for that pipeline and reports both errors if the retry fails.
+
+- Pace optional texture promotions and demotions during slow gameplay on small texture pools, including outside the Native 15 preset. Reaching the promotion count limit no longer requests extra evictions.
+
+- At native frame intervals of 100 ms or longer, MVFG generates one recent pose and defaults to at most 16 ms of intentional pacing delay for the real frame. Frame generation uses wall time even when display pacing is disabled.
+
 - Keep descriptor copies and background scans from claiming material textures as GPU-written. Track streamed Metal texture heaps and fence block-compressed texture copies before subsequent encoders sample baked materials.
 
 - Shader conversion fallbacks now use cache entries specific to the converter build, preserving native AIR shader hits across converter upgrades. Capri can package the macOS Metal Shader Converter from the mounted GPTK 4.0 beta 4 image and resolves the declared entry point of single-stage DXIL shaders.

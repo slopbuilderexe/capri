@@ -18,6 +18,7 @@ enum LaunchError: LocalizedError {
     case invalidDumpFolder
     case missingExecutable(String)
     case missingBinary(String)
+    case missingBundledConverter
     case failedToSpawn(String)
 
     var errorDescription: String? {
@@ -28,6 +29,8 @@ enum LaunchError: LocalizedError {
             return "Could not find a game executable (.exe) in \(path)."
         case .missingBinary(let path):
             return "Could not find an executable xhost binary at \(path)."
+        case .missingBundledConverter:
+            return "Capri.app is missing its embedded Metal Shader Converter. Replace the app with a complete build."
         case .failedToSpawn(let msg):
             return "Failed to launch the game: \(msg)"
         }
@@ -94,11 +97,6 @@ enum GameLauncherService {
 
         let runName = runNameOverride ?? generateRunName(config: config)
         var env: [String: String] = [:]
-
-        // Always wire XH_METALIRCONVERTER so clean Macs without Apple's Metal Shader Converter package work out of the box
-        if let converterPath = BundledRuntime.resolvedMetalConverterPath() {
-            env["XH_METALIRCONVERTER"] = converterPath
-        }
 
         // The Metal compiler for the game's ahead-of-time shaders, found on this Mac now (the
         // bundle carries no path to one). A value the user set, here or in the environment, stays.
@@ -249,6 +247,15 @@ enum GameLauncherService {
                 if k == "XH_TITLE_RENDER_SCALE" { env.removeValue(forKey: DisplayInfo.MetalFXProfile.key) }
                 env[k] = custom.value
             }
+        }
+
+        // Apply the app's converter after user overrides. Both Play and shader
+        // preparation launch xhost with this plan.
+        if BundledRuntime.isAppBundle {
+            guard let path = bundled.metalIRConverterPath else { throw LaunchError.missingBundledConverter }
+            env["XH_METALIRCONVERTER"] = path
+        } else if env["XH_METALIRCONVERTER"] == nil, let path = BundledRuntime.resolvedMetalConverterPath() {
+            env["XH_METALIRCONVERTER"] = path
         }
 
         // Validate the final environment so saved scales and custom overrides use

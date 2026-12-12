@@ -988,7 +988,7 @@ fn set_constants(enc: &ProtocolObject<dyn MTLComputeCommandEncoder>, c: &Constan
     }
 }
 
-/// Encodes `factor - 1` interpolated scene frames (`t = 1/factor, ..., (factor-1)/factor`)
+/// Encodes the requested chronological interpolation times between the previous and current frames
 /// into `commands` (no encoder open) and returns their `BGRA8Unorm` textures in chronological order.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode(
@@ -1004,10 +1004,11 @@ pub(crate) fn encode(
     up_a: &Upscale,
     up_b: &Upscale,
     osz: (usize, usize),
-    factor: u8,
+    times: &[f32],
     show_b: bool,
 ) -> Option<Vec<Texture>> {
-    let gen_count = (factor.saturating_sub(1) as usize).clamp(1, MAX_GENERATED);
+    let gen_count = times.len();
+    if !(1..=MAX_GENERATED).contains(&gen_count) { return None; }
     let pipes = pipelines(host)?;
     let rsz = effective_render_size(up_b.render, depth_b.0.width(), depth_b.0.height());
     let rsz_a = effective_render_size(up_a.render, depth_a.0.width(), depth_a.0.height());
@@ -1074,8 +1075,8 @@ pub(crate) fn encode(
     }
 
     let mut out_textures = Vec::with_capacity(gen_count);
-    for k in 0..gen_count {
-        c.t = (k + 1) as f32 / f32::from(factor);
+    for (k, &t) in times.iter().enumerate() {
+        c.t = t;
         let out_tex = res.outputs[k].as_ref()?.clone();
         let lvl0 = res.lvl[0].as_ref()?;
 
@@ -1334,7 +1335,7 @@ mod tests {
             &up,
             &up,
             (out_w, out_h),
-            3,
+            &[1.0 / 3.0, 2.0 / 3.0],
             false,
         )
         .expect("mvfg 3x encode must succeed");
@@ -1487,7 +1488,7 @@ mod tests {
             &up,
             &up,
             (out_w, out_h),
-            3,
+            &[1.0 / 3.0, 2.0 / 3.0],
             false,
         )
         .expect("mvfg 3x 764x480->1718x1080 must succeed");
@@ -1666,7 +1667,7 @@ mod tests {
             &up,
             &up,
             (out_w, out_h),
-            3,
+            &[1.0 / 3.0, 2.0 / 3.0],
             false,
         )
         .expect("mvfg 3x cutscene sentinel test must succeed");

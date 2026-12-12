@@ -138,9 +138,9 @@ fn main() {
         std::process::exit(1);
     }
     #[cfg(target_os = "macos")]
-    if victory_gpu::metal::frame_pacing_enabled() {
+    if victory_gpu::metal::frame_generation_enabled() {
         services::use_realtime_title_clock();
-        eprintln!("[xhost] frame generation display pacer enabled; game clock follows wall time");
+        eprintln!("[xhost] frame generation enabled; game clock follows wall time");
     }
     let exe = PathBuf::from(exe);
     game_lock(&exe);

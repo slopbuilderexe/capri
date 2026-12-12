@@ -123,9 +123,19 @@ if [ -z "${XH_METALIRCONVERTER:-}" ] && [ -f "$GPTK_PKG" ]; then
 fi
 if [ -f "$CONVERTER_SRC" ]; then
   lipo -verify_arch arm64 "$CONVERTER_SRC" || { echo "ERROR: converter requires an arm64 slice" >&2; exit 1; }
-elif [ -n "${XH_METALIRCONVERTER:-}" ] || [ -f "$GPTK_PKG" ]; then
-  echo "ERROR: the selected macOS Metal Shader Converter is missing" >&2
+else
+  echo "ERROR: mount Game Porting Toolkit 4.0 beta 4 or set XH_METALIRCONVERTER to its macOS dylib" >&2
   exit 1
+fi
+
+# With no explicit build override, only ship the beta 4 release bytes.
+if [ -z "${XH_METALIRCONVERTER:-}" ]; then
+  beta4_sha256=cfb74a34127b98f29e7d1dfa1a4622f6276954fb51d235e66f9c535e27591b48
+  actual_sha256="$(shasum -a 256 "$CONVERTER_SRC" | awk '{print $1}')"
+  if [ "$actual_sha256" != "$beta4_sha256" ]; then
+    echo "ERROR: mount Game Porting Toolkit 4.0 beta 4 to embed the beta 4 converter" >&2
+    exit 1
+  fi
 fi
 
 echo "==> Building $APP_NAME (ARM64 Release)..."
@@ -167,10 +177,8 @@ chmod +x "$RUNTIME_DIR/xhost"
 scrub_binary "$RUNTIME_DIR/xhost"
 codesign --force --sign - "$RUNTIME_DIR/xhost"
 
-if [ -f "$CONVERTER_SRC" ]; then
-  echo "==> Embedding Apple Metal Shader Converter (libmetalirconverter.dylib)..."
-  cp -p "$CONVERTER_SRC" "$RUNTIME_DIR/libmetalirconverter.dylib"
-fi
+echo "==> Embedding Apple Metal Shader Converter (libmetalirconverter.dylib)..."
+cp -p "$CONVERTER_SRC" "$RUNTIME_DIR/libmetalirconverter.dylib"
 
 # Embed BOTH 81-kernel sets so XH_GPU_DIRECT_BIND=stage3 loads native-metallib-81-direct
 # and XH_GPU_DIRECT_BIND=0 falls back cleanly to native-metallib-81
